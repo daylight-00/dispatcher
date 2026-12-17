@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from .cache import cache_ready
 from .storage import Session, publish
 
 
@@ -29,6 +30,18 @@ def identifier(name):
 class Shard:
     seconds: int
     exclusive: str = ""
+    cache_key: str = ""
+
+    def describe(self):
+        if type(self.seconds) is not int or self.seconds <= 0:
+            raise ValueError("Invalid minimum remaining seconds")
+        if not isinstance(self.exclusive, str) or not isinstance(self.cache_key, str):
+            raise TypeError("Invalid shard resource")
+        # Preserve the original catalog and version for unkeyed tasks.
+        fields = [self.seconds, self.exclusive]
+        if self.cache_key:
+            fields.append(identifier(self.cache_key))
+        return fields
 
 
 @dataclass(frozen=True)
@@ -44,14 +57,11 @@ class Runner:
         task = self.shards.get(key)
         if task is None and self.resolve:
             task = self.resolve(key)
-        if (
-            not isinstance(task, Shard)
-            or type(task.seconds) is not int
-            or task.seconds <= 0
-            or not isinstance(task.exclusive, str)
-        ):
+        if task is None:
             raise ValueError(f"Invalid or unknown shard {key}")
-        return [task.seconds, task.exclusive]
+        if not isinstance(task, Shard):
+            raise TypeError(f"Invalid shard {key}")
+        return task.describe()
 
 
 @dataclass(frozen=True)
@@ -62,6 +72,7 @@ class Claim:
     device: str
     release: str
     attempt: str
+    cache_key: str = ""
 
     @property
     def key(self):
@@ -77,14 +88,13 @@ class Queue:
         self.runners = dict(runners)
         self.job = job
         self.session = None
+        self.waiting_for_cache = False
         definitions = {}
         for name, runner in runners.items():
             identifier(name)
             rows = []
             for key, shard in runner.shards.items():
-                if type(shard.seconds) is not int or shard.seconds <= 0:
-                    raise ValueError("Invalid minimum remaining seconds")
-                rows.append((identifier(key), shard.seconds, shard.exclusive))
+                rows.append((identifier(key), *shard.describe()))
             definitions[name] = (runner.gated, runner.resolve is not None, rows)
         self.version = digest([version, definitions])
         self.cached = None
@@ -273,6 +283,7 @@ class Queue:
             }
 
     def reserve(self, devices, seconds):
+        self.waiting_for_cache = False
         if not devices:
             return []
         if len(set(devices)) != len(devices) or not all(devices):
@@ -285,6 +296,15 @@ class Queue:
                 self.event("interrupted", uid, actor)
             busy = state["busy"]
             occupied = {v["exclusive"] for v in busy.values() if v["exclusive"]}
+            active_caches = set()
+            for uid, actor in busy.items():
+                spec = catalog["campaigns"][actor["campaign"]]["spec"]
+                task = Shard(*spec["tasks"][uid.split("/", 1)[1]])
+                if task.cache_key:
+                    active_caches.add(task.cache_key)
+            # Only memoize for this transaction. A publisher can finish building
+            # and continue training long before the owning claim is completed.
+            warm = {}
             blocked = {v["campaign"] for v in state["failed"].values()}
             used = set(busy) | set(state["done"])
             claims = []
@@ -311,16 +331,27 @@ class Queue:
                         or not reg.ready(key)
                     ):
                         continue
+                    if task.cache_key:
+                        cache = task.cache_key
+                        if cache not in warm:
+                            warm[cache] = cache_ready(self.runtime / "cache" / cache)
+                        if not warm[cache] and cache in active_caches:
+                            self.waiting_for_cache = True
+                            continue
+                        active_caches.add(cache)
                     if task.exclusive:
                         occupied.add(task.exclusive)
                     device = devices[len(claims)]
                     attempt = f"{self.session.worker['token']}-{time.time_ns()}"
-                    claim = Claim(name, runner, key, device, c["release"], attempt)
+                    claim = Claim(
+                        name, runner, key, device, c["release"], attempt, task.cache_key
+                    )
                     busy[uid] = {
                         **self.session.worker,
                         "campaign": name,
                         "device": device,
                         "exclusive": task.exclusive,
+                        "cache_key": task.cache_key,
                         "started": time.time(),
                         "attempt": attempt,
                         "manifest": c["sha256"],
@@ -340,8 +371,16 @@ class Queue:
                 not actor
                 or actor["token"] != self.session.worker["token"]
                 or actor["attempt"] != claim.attempt
+                or actor.get("cache_key", "") != claim.cache_key
             ):
                 raise RuntimeError("Lost task ownership")
+            if (
+                rc == 0
+                and claim.cache_key
+                and not cache_ready(self.runtime / "cache" / claim.cache_key)
+            ):
+                print("missing cache publication", claim.key, flush=True)
+                rc = 1
             field = "failed" if rc else "done"
             state[field][claim.key] = {
                 "campaign": actor["campaign"],
@@ -351,3 +390,4 @@ class Queue:
             }
             publish(self.state, state)
             self.event(field, claim.key, dict(actor, rc=rc))
+            return rc

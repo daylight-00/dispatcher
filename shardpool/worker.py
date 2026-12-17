@@ -27,7 +27,7 @@ def work(queue, devices, end, *, poll=1):
                 rc = proc.poll()
                 if rc is None:
                     continue
-                queue.complete(claim, rc)
+                rc = queue.complete(claim, rc)
                 print("finish", claim.key, rc, flush=True)
                 failed |= bool(rc)
                 del live[gpu]
@@ -42,6 +42,12 @@ def work(queue, devices, end, *, poll=1):
                                 claim.shard, claim.release
                             )
                         )
+                        env = dict(os.environ, CUDA_VISIBLE_DEVICES=claim.device)
+                        env.pop("SHARDPOOL_CACHE_DIR", None)
+                        if claim.cache_key:
+                            env["SHARDPOOL_CACHE_DIR"] = str(
+                                queue.runtime.absolute() / "cache" / claim.cache_key
+                            )
                         with log.open("xb") as stream:
                             proc = subprocess.Popen(
                                 command,
@@ -49,7 +55,7 @@ def work(queue, devices, end, *, poll=1):
                                 stderr=subprocess.STDOUT,
                                 pass_fds=(queue.session.session.fileno(),),
                                 start_new_session=True,
-                                env=dict(os.environ, CUDA_VISIBLE_DEVICES=claim.device),
+                                env=env,
                             )
                     except (
                         OSError,
@@ -70,7 +76,8 @@ def work(queue, devices, end, *, poll=1):
                     # A launch error may leave other campaigns ready. Retry
                     # scheduling once after failed starts, never wait for new work.
                     continue
-                return int(failed)
+                if draining or not queue.waiting_for_cache:
+                    return int(failed)
             time.sleep(poll)
     finally:
         for _, proc in live.values():

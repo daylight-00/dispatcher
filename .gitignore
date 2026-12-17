@@ -5,3 +5,10 @@ __pycache__/
 .ruff_cache/
 dist/
 build/
+
+# Local pool state and credentials
+/pool/
+.env
+.env.*
+*.log
+slurm-*.out
