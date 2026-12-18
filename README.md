@@ -106,3 +106,7 @@ Pool state and event logs record local usernames, hostnames, job IDs and process
 ## Tests
 
 Run `python -m unittest discover -s tests -v` from this checkout. The suite uses synthetic subprocesses, concurrent claimers, inherited descriptors and mocked Slurm accounting. It never submits a job.
+
+## License
+
+[MIT License](LICENSE) · Copyright (c) 2026 David Hyunyoo Jang
