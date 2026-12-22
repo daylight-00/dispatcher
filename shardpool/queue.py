@@ -31,6 +31,7 @@ class Shard:
     seconds: int
     exclusive: str = ""
     cache_key: str = ""
+    ready_key: str = ""
 
     def describe(self):
         if type(self.seconds) is not int or self.seconds <= 0:
@@ -39,8 +40,12 @@ class Shard:
             raise TypeError("Invalid shard resource")
         # Preserve the original catalog and version for unkeyed tasks.
         fields = [self.seconds, self.exclusive]
-        if self.cache_key:
-            fields.append(identifier(self.cache_key))
+        if not isinstance(self.ready_key, str):
+            raise TypeError("Invalid readiness group")
+        if self.cache_key or self.ready_key:
+            fields.append(identifier(self.cache_key) if self.cache_key else "")
+        if self.ready_key:
+            fields.append(identifier(self.ready_key))
         return fields
 
 
@@ -305,6 +310,7 @@ class Queue:
             # Only memoize for this transaction. A publisher can finish building
             # and continue training long before the owning claim is completed.
             warm = {}
+            readiness = {}
             blocked = {v["campaign"] for v in state["failed"].values()}
             used = set(busy) | set(state["done"])
             claims = []
@@ -328,8 +334,16 @@ class Queue:
                         uid in used
                         or task.seconds > seconds
                         or task.exclusive in occupied
-                        or not reg.ready(key)
                     ):
+                        continue
+                    # Same prerequisite, one probe per runner and transaction.
+                    if task.ready_key:
+                        group = (runner, task.ready_key)
+                        if group not in readiness:
+                            readiness[group] = reg.ready(key)
+                        if not readiness[group]:
+                            continue
+                    elif not reg.ready(key):
                         continue
                     if task.cache_key:
                         cache = task.cache_key

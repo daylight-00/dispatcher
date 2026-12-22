@@ -46,6 +46,16 @@ python project_pool.py status
 python project_pool.py history
 ```
 
+## Grouping input checks
+
+For shards with identical prerequisites, set the same optional
+`Shard(900, ready_key="batch-1")`. Within a single reservation the queue calls
+`Runner.ready(shard_id)` once for the first eligible member of each group per
+runner. It checks again on the next reservation so newly published inputs
+can immediately unlock work. Leave the key empty for per-shard checks. Group
+only tasks whose entire readiness condition is identical, and validate the
+actual inputs again in each child. Cache ownership remains independent.
+
 ## Sharing a cache across allocations
 
 Give every consumer of one immutable artifact the same `cache_key`. The key is

@@ -75,6 +75,34 @@ class Tests(unittest.TestCase):
         self.q.init()
         self.enterContext(self.q)
 
+    def test_shared_readiness_is_scoped_and_refreshed(self):
+        probes = []
+        ready = False
+        group = {str(i): Shard(1, ready_key="input") for i in range(9)}
+        runners = {
+            "a": Runner(group, None, ready=lambda key: probes.append(key) or ready),
+            "b": Runner(group, None),
+        }
+        q = Queue(self.root.parent / "group", runners, "v1")
+        q.init()
+        with q:
+            q.manage("add", "first", runner="a")
+            q.manage("add", "other", runner="b", keys=["0"])
+            (only,) = q.reserve(["0", "1"], 2)
+            self.assertEqual(only.runner, "b")
+            q.complete(only, 0)
+            self.assertEqual(probes, ["0"])
+            ready = True
+            claims = q.reserve(["0", "1"], 2)
+            self.assertEqual(len(claims), 2)
+            self.assertEqual(probes, ["0", "0"])
+            for c in claims:
+                q.complete(c, 0)
+        self.assertEqual(Shard(1).describe(), [1, ""])
+        self.assertEqual(Shard(1, "", "data").describe(), [1, "", "data"])
+        with self.assertRaises(ValueError):
+            Shard(1, ready_key="../escape").describe()
+
     def test_hot_add(self):
         q = self.q
         q.manage("add", "old", runner="fit", keys=["slow", "next"], priority=3)
