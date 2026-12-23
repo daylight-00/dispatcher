@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import pwd
+import random
 import subprocess
 import time
 import uuid
@@ -123,6 +124,8 @@ class Session:
         (stage / name).write_text(json.dumps(self.worker))
         start = time.monotonic()
         probe = start + 2
+        delay = 0.02
+        jitter = random.SystemRandom()
         try:
             while True:
                 try:
@@ -144,8 +147,16 @@ class Session:
                             owner.unlink()
                         probe = now + (60 if remote else 2)
                     except (FileNotFoundError, StopIteration):
-                        pass
-                time.sleep(0.02)
+                        probe = now + 2
+                    except OSError as exc:
+                        # NFS can return ESTALE while a concurrent rename replaces
+                        # the gate being inspected. Never infer owner death from it.
+                        if exc.errno != errno.ESTALE:
+                            raise
+                        probe = now + 2
+                # Spread out competing metadata operations on shared storage.
+                time.sleep(jitter.uniform(delay / 2, delay))
+                delay = min(0.25, delay * 2)
             try:
                 yield
             finally:
