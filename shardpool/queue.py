@@ -1,5 +1,6 @@
 """Immutable task definitions, owner-managed policy and shared claim state."""
 
+import copy
 import hashlib
 import json
 import os
@@ -7,7 +8,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .cache import cache_ready
@@ -21,7 +22,9 @@ def digest(value):
 
 
 def identifier(name):
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}", name):
+    if not isinstance(name, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}", name
+    ):
         raise ValueError(f"Invalid identifier {name!r}")
     return name
 
@@ -70,6 +73,35 @@ class Runner:
 
 
 @dataclass(frozen=True)
+class ParameterizedRunner:
+    """Bind new JSON input records to code already installed on the workers."""
+
+    resolve: Callable[[str, dict], Shard]
+    command: Callable[[str, dict, str], Sequence[str]]
+    gated: bool = False
+    ready: Callable[[str, dict], bool] = lambda key, params: True
+
+    def describe(self, key, params):
+        identifier(key)
+        if not isinstance(params, dict):
+            raise TypeError("Each shard requires a JSON object")
+        task = self.resolve(key, copy.deepcopy(params))
+        if not isinstance(task, Shard):
+            raise TypeError(f"Invalid shard description for {key}")
+        return task.describe()
+
+
+def _tasks(reg, keys, records):
+    if isinstance(reg, ParameterizedRunner):
+        if not isinstance(records, dict) or set(records) != set(keys):
+            raise ValueError("Expected a manifest with exactly one record per shard")
+        return {k: reg.describe(k, records[k]) for k in keys}
+    if records is not None:
+        raise ValueError("This runner does not accept parameter records")
+    return {k: reg.describe(k) for k in keys}
+
+
+@dataclass(frozen=True)
 class Claim:
     campaign: str
     runner: str
@@ -78,6 +110,7 @@ class Claim:
     release: str
     attempt: str
     cache_key: str = ""
+    params: dict | None = field(default=None, repr=False, compare=False)
 
     @property
     def key(self):
@@ -97,6 +130,9 @@ class Queue:
         definitions = {}
         for name, runner in runners.items():
             identifier(name)
+            if isinstance(runner, ParameterizedRunner):
+                definitions[name] = ("parameters-v1", runner.gated)
+                continue
             rows = []
             for key, shard in runner.shards.items():
                 rows.append((identifier(key), *shard.describe()))
@@ -135,12 +171,26 @@ class Queue:
             runner = spec["runner"]
             if digest(spec) != c["sha256"] or spec["version"] != self.version:
                 raise ValueError("Manifest changed")
+            if (
+                runner not in self.runners
+                or _tasks(self.runners[runner], spec["keys"], spec.get("records"))
+                != spec["tasks"]
+            ):
+                raise ValueError("Unknown runner or changed shard")
+            removed = c.get("removed", [])
+            if (
+                not isinstance(removed, list)
+                or len(removed) != len(set(removed))
+                or not set(removed) <= spec["tasks"].keys()
+            ):
+                raise ValueError("Invalid removed shard list")
+            if removed and (
+                c["pause"] is not True or type(c.get("user_pause")) is not bool
+            ):
+                raise ValueError("Invalid withdrawal policy")
             for key in spec["keys"]:
                 uid = runner + "/" + key
-                if (
-                    uid in keys
-                    or self.runners[runner].describe(key) != spec["tasks"][key]
-                ):
+                if uid in keys:
                     raise ValueError("Unknown or duplicate shard")
                 keys[uid] = name
         self.cached = raw, data, keys
@@ -150,8 +200,8 @@ class Queue:
         self.catalog()
         data = json.loads(self.state.read_bytes())
         seen = set()
-        for field in ("busy", "done", "failed"):
-            for uid, actor in data[field].items():
+        for category in ("busy", "done", "failed"):
+            for uid, actor in data[category].items():
                 if (
                     uid in seen
                     or self.cached[2].get(uid) != actor["campaign"]
@@ -179,22 +229,39 @@ class Queue:
         priority=None,
         hold=False,
         release="",
+        records=None,
     ):
         if os.geteuid() != self.root.stat().st_uid:
             raise PermissionError("Only the owner may manage campaigns")
         if priority is not None and (type(priority) is not int or priority < 0):
             raise ValueError("Expected a non-negative priority")
+        if records is not None and action != "add":
+            raise ValueError("Records can only be supplied to add")
         with self.session.mutex():
             # Edit a private copy so a rejected change cannot affect the live view.
             self.catalog()
             data = json.loads(self.cached[0])
             campaigns = data["campaigns"]
+            changes = {}
             if action == "add":
                 identifier(name)
                 if name in campaigns:
                     raise ValueError("Campaign already exists")
+                if runner not in self.runners:
+                    raise ValueError(f"Unknown runner {runner}")
                 reg = self.runners[runner]
-                keys = list(reg.shards if keys is None else keys)
+                if isinstance(reg, ParameterizedRunner):
+                    if keys is not None or not isinstance(records, dict):
+                        raise ValueError("Use --manifest for a parameterized runner")
+                    if any(not isinstance(k, str) for k in records):
+                        raise ValueError("Expected string shard IDs")
+                    snapshot = json.loads(json.dumps(records, allow_nan=False))
+                    if snapshot != records:
+                        raise ValueError("Use JSON values with string object keys")
+                    records = snapshot
+                    keys = list(records)
+                else:
+                    keys = list(reg.shards if keys is None else keys)
                 if (
                     not keys
                     or len(set(keys)) != len(keys)
@@ -205,8 +272,10 @@ class Queue:
                     "version": self.version,
                     "runner": runner,
                     "keys": keys,
-                    "tasks": {k: reg.describe(k) for k in keys},
+                    "tasks": _tasks(reg, keys, records),
                 }
+                if records is not None:
+                    spec["records"] = records
                 campaigns[name] = {
                     "spec": spec,
                     "sha256": digest(spec),
@@ -218,9 +287,39 @@ class Queue:
             elif action in ("drain", "undrain"):
                 data["drain"] = action == "drain"
             else:
+                if name not in campaigns:
+                    raise ValueError(f"Unknown campaign {name}")
                 c = campaigns[name]
-                if action in ("pause", "resume"):
-                    c["pause"] = action == "pause"
+                if action in ("remove", "restore"):
+                    # Policy edit only. Preserve manifests, leases, failures and outputs.
+                    group = c["spec"]["keys"]
+                    chosen = group if keys is None else list(keys)
+                    if (
+                        not chosen
+                        or len(chosen) != len(set(chosen))
+                        or not set(chosen) <= c["spec"]["tasks"].keys()
+                    ):
+                        raise ValueError("Empty, unknown or duplicate campaign key")
+                    removed = set(c.get("removed", []))
+                    updated = (
+                        removed.union(chosen)
+                        if action == "remove"
+                        else removed.difference(chosen)
+                    )
+                    changes["keys"] = sorted(updated ^ removed)
+                    if not changes["keys"]:
+                        return
+                    # A legacy reader only understands pause. It must never claim
+                    # a removed key, even when only part of the campaign is removed.
+                    if updated:
+                        c.setdefault("user_pause", c["pause"])
+                        c["pause"] = True
+                        c["removed"] = sorted(updated)
+                    else:
+                        c["pause"] = c.pop("user_pause")
+                        c.pop("removed", None)
+                elif action in ("pause", "resume"):
+                    c["user_pause" if c.get("removed") else "pause"] = action == "pause"
                 elif action == "priority" and priority is not None:
                     c["priority"] = priority
                 elif action == "authorize":
@@ -250,12 +349,13 @@ class Queue:
                     "priority": priority,
                     "release": release,
                     "sha256": campaigns[name]["sha256"] if name else "",
+                    **changes,
                 }
             )
             publish(self.control, data)
 
     def blocked(self, c):
-        return c["pause"] or (
+        return c.get("user_pause", c["pause"]) or (
             self.runners[c["spec"]["runner"]].gated and not c["release"]
         )
 
@@ -271,12 +371,22 @@ class Queue:
             for name, c in catalog["campaigns"].items():
                 n = len(c["spec"]["keys"])
                 nums = {k: counter[name] for k, counter in counts.items()}
+                removed = c.get("removed", [])
+                skipped = sum(
+                    all(
+                        c["spec"]["runner"] + "/" + k not in entries
+                        for entries in state.values()
+                    )
+                    for k in removed
+                )
                 result[name] = {
                     "runner": c["spec"]["runner"],
                     "priority": c["priority"],
                     "held": self.blocked(c),
                     "total": n,
-                    "pending": n - sum(nums.values()),
+                    "pending": n - sum(nums.values()) - skipped,
+                    "removed": skipped,
+                    **({"removed_keys": list(removed)} if removed else {}),
                     **nums,
                 }
             return {
@@ -286,6 +396,13 @@ class Queue:
                     key: [v["job"], v["device"]] for key, v in state["busy"].items()
                 },
             }
+
+    def command(self, claim):
+        """Resolve only a claimed ID against its pinned runner and input record."""
+        reg = self.runners[claim.runner]
+        if isinstance(reg, ParameterizedRunner):
+            return reg.command(claim.shard, claim.params, claim.release)
+        return reg.command(claim.shard, claim.release)
 
     def reserve(self, devices, seconds):
         self.waiting_for_cache = False
@@ -311,8 +428,16 @@ class Queue:
             # and continue training long before the owning claim is completed.
             warm = {}
             readiness = {}
-            blocked = {v["campaign"] for v in state["failed"].values()}
-            used = set(busy) | set(state["done"])
+            excluded = {
+                name: set(c.get("removed", []))
+                for name, c in catalog["campaigns"].items()
+            }
+            blocked = {
+                v["campaign"]
+                for uid, v in state["failed"].items()
+                if uid.split("/", 1)[1] not in excluded[v["campaign"]]
+            }
+            used = set(busy) | set(state["done"]) | set(state["failed"])
             claims = []
             order = sorted(
                 catalog["campaigns"].items(),
@@ -325,25 +450,28 @@ class Queue:
                     continue
                 runner = c["spec"]["runner"]
                 reg = self.runners[runner]
+                records = c["spec"].get("records")
                 for key in c["spec"]["keys"]:
                     if len(claims) == len(devices):
                         break
                     uid = runner + "/" + key
                     task = Shard(*c["spec"]["tasks"][key])
                     if (
-                        uid in used
+                        key in excluded[name]
+                        or uid in used
                         or task.seconds > seconds
                         or task.exclusive in occupied
                     ):
                         continue
                     # Same prerequisite, one probe per runner and transaction.
-                    if task.ready_key:
-                        group = (runner, task.ready_key)
-                        if group not in readiness:
-                            readiness[group] = reg.ready(key)
-                        if not readiness[group]:
-                            continue
-                    elif not reg.ready(key):
+                    group = (runner, task.ready_key or key, bool(task.ready_key))
+                    if group not in readiness:
+                        readiness[group] = (
+                            reg.ready(key, copy.deepcopy(records[key]))
+                            if records is not None
+                            else reg.ready(key)
+                        )
+                    if not readiness[group]:
                         continue
                     if task.cache_key:
                         cache = task.cache_key
@@ -358,7 +486,14 @@ class Queue:
                     device = devices[len(claims)]
                     attempt = f"{self.session.worker['token']}-{time.time_ns()}"
                     claim = Claim(
-                        name, runner, key, device, c["release"], attempt, task.cache_key
+                        name,
+                        runner,
+                        key,
+                        device,
+                        c["release"],
+                        attempt,
+                        task.cache_key,
+                        copy.deepcopy(records[key]) if records is not None else None,
                     )
                     busy[uid] = {
                         **self.session.worker,

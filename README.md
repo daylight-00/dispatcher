@@ -1,6 +1,6 @@
 # dispatcher
 
-`shardpool` schedules one task per GPU across active Slurm allocations. Workers claim tasks from a shared filesystem as GPUs become available. The pool owner can add, pause or reprioritize work without restarting workers.
+`shardpool` schedules one task per GPU across active Slurm allocations. Workers claim tasks from a shared filesystem as GPUs become available. The pool owner can add, withdraw, restore or reprioritize work without restarting workers.
 
 The package uses only the Python standard library. It requires Linux, Python 3.11+ and a shared filesystem with atomic directory rename. Each worker uses the GPUs visible on its node through `CUDA_VISIBLE_DEVICES`. Remote recovery uses `sacct` when Slurm accounting is available.
 
@@ -45,6 +45,57 @@ python project_pool.py resume round2
 python project_pool.py status
 python project_pool.py history
 ```
+
+## Modify a live queue
+
+The owner can withdraw selected IDs or an entire campaign. These commands take effect at the next reservation. A claim already reserved on a GPU finishes normally. Workers leave completed outputs, cache files, logs and failure records in place.
+
+```bash
+python project_pool.py remove round1 --keys part-1 part-3
+python project_pool.py restore round1 --keys part-1
+python project_pool.py remove round2
+python project_pool.py restore round2
+python project_pool.py status
+python project_pool.py history
+```
+
+Both commands also accept `--file ids.txt` with one shard ID per line. Omitting the selector or specifying `--all` targets the entire campaign. A malformed request rejects the whole change. Repeating the same operation has no effect. A withdrawn ID stays reserved to its original campaign. Use `restore` for the same work and a new ID for changed inputs.
+
+- `removed_keys` lists the scheduling exclusions. `removed` counts excluded keys without an active or terminal record. The counts for pending, removed, busy, done and failed sum to the original campaign size.
+- If a withdrawn task loses its lease, it stays out of rotation. Restoring a completed task never runs it again. Withdrawing a failed ID unblocks its siblings. Restoring the failed ID reinstates its failure until `retry`.
+- Pause, release approval and global drain remain independent of removal. Use `pause` to put all work in a campaign on temporary hold.
+
+### Supply parameters after worker startup
+
+Install a `ParameterizedRunner` before starting the pool. It accepts new shard IDs and data through the catalog. The project supplies a validator and a fixed command builder. Here a worker can receive new batch sizes while running.
+
+```python
+from shardpool import ParameterizedRunner
+
+def resolve(key, params):
+    if set(params) != {"size"} or type(params["size"]) is not int:
+        raise ValueError("Expected an integer size")
+    if not 1 <= params["size"] <= 4096:
+        raise ValueError("Size outside the supported range")
+    return Shard(seconds=900)
+
+def process(key, params, release):
+    return [sys.executable, str(here / "process.py"), key, "--size", str(params["size"])]
+
+# Include this entry in runners before calling cli on the controller and workers.
+runners["batch"] = ParameterizedRunner(resolve, process)
+```
+
+```bash
+printf '%s\n' '{"b1":{"size":32},"b2":{"size":64}}' > batches.json
+python project_pool.py add urgent batch --manifest batches.json --priority 0
+python project_pool.py remove urgent --keys b2
+python project_pool.py restore urgent --keys b2
+```
+
+The Python equivalent is `queue.manage("add", "urgent", runner="batch", records={"b1": {"size": 32}}, priority=0)`. A manifest maps unique IDs to JSON objects. The queue snapshots the records and resolved resources into the immutable campaign digest. Editing the source file later cannot change pending work. The optional `ready(key, params)` callback runs under the reservation mutex. Keep both `ready` and `resolve` cheap and deterministic.
+
+Keep credentials out of manifests. Validate every input field in the project and supply the executable and argument structure in code. Changes to runner code or the set of runner types require a new pinned deployment. Use the same release across all participants. An existing fixed runner can still add IDs from its registered set or use its `resolve(key)` callback. An exited allocation needs a new worker.
 
 ## Grouping input checks
 
@@ -108,6 +159,12 @@ previously unkeyed shards. Existing catalog definitions retain their hashes.
 - Failure blocks subsequent claims for that campaign. Other campaigns continue. Use `retry NAME` after reviewing logs. It clears failed entries only. Interrupted claims are retried after local process leases close or remote Slurm accounting confirms termination. Missing accounting leaves ownership intact. Terminal state survives the last worker exiting. Check events.jsonl and attempt logs in runtime. Side effects must be safe to repeat if a node dies after output publication and before completion.
 - `drain` stops new claims globally and `undrain` reopens the pool. Send SIGUSR1 to the batch supervisor to drain one worker. Use exec in the batch script. Tasks must fit the remaining time indicated by SLURM_JOB_END_TIME. Set conservative per-shard minimums including a signal margin. The worker honours CUDA_VISIBLE_DEVICES. It exits when no running or eligible work remains. Adding a campaign does not submit a job or wake an exited allocation.
 - Requires coherent reads, atomic same-filesystem directory rename, local flock inheritance and a common writable runtime directory. Retain lease files for recovery. If an owner process dies during a cross-node control transaction outside Slurm, inspect the gate owner and confirm termination before manual recovery. Never remove a live gate. Use this queue only among trusted participants.
+
+## Shared storage
+
+Workers back off while waiting for the directory lock. A stale NFS handle during an owner probe triggers a fresh attempt to acquire the lock. The worker requires evidence of termination before reclaiming a lease. It times out after 180 seconds of contention if ownership remains unresolved.
+
+To limit metadata traffic, stage immutable code and inputs in private node-local scratch and verify them against the same release on each worker. Keep the catalog, runtime, leases and shared cache on the same shared filesystem for every participant. Publish outputs before reporting success. If the shared filesystem becomes unavailable, stop new claims until the original pool can be read and reconciled.
 
 ## Runtime privacy
 

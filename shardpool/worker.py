@@ -37,11 +37,7 @@ def work(queue, devices, end, *, poll=1):
                 for claim in queue.reserve(free, end - time.time()):
                     log = queue.runtime / "logs" / (claim.attempt + ".log")
                     try:
-                        command = list(
-                            queue.runners[claim.runner].command(
-                                claim.shard, claim.release
-                            )
-                        )
+                        command = list(queue.command(claim))
                         env = dict(os.environ, CUDA_VISIBLE_DEVICES=claim.device)
                         env.pop("SHARDPOOL_CACHE_DIR", None)
                         if claim.cache_key:
@@ -88,23 +84,47 @@ def work(queue, devices, end, *, poll=1):
             signal.signal(s, handler)
 
 
+def _unique_object(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError(f"Duplicate manifest field: {key}")
+        result[key] = value
+    return result
+
+
 def cli(root, runners, version):
     parser = argparse.ArgumentParser(description=__doc__)
     cmd = parser.add_subparsers(dest="action", required=True)
     for action in ("init", "status", "drain", "undrain", "worker", "history"):
         cmd.add_parser(action)
-    for action in ("pause", "resume", "retry", "priority", "authorize", "add"):
+    for action in (
+        "pause",
+        "resume",
+        "retry",
+        "priority",
+        "authorize",
+        "add",
+        "remove",
+        "restore",
+    ):
         sub = cmd.add_parser(action)
         sub.add_argument("name")
         if action == "priority":
             sub.add_argument("priority", type=int)
         elif action == "authorize":
             sub.add_argument("release")
-        elif action == "add":
-            sub.add_argument("runner", choices=sorted(runners))
-            sub.add_argument("--priority", type=int, default=1)
-            sub.add_argument("--hold", action="store_true")
-            source = sub.add_mutually_exclusive_group(required=True)
+        elif action in ("add", "remove", "restore"):
+            source = sub.add_mutually_exclusive_group(required=action == "add")
+            if action == "add":
+                sub.add_argument("runner", choices=sorted(runners))
+                sub.add_argument("--priority", type=int, default=1)
+                sub.add_argument("--hold", action="store_true")
+                source.add_argument(
+                    "--manifest",
+                    type=Path,
+                    help="JSON map of shard IDs to parameter objects",
+                )
             source.add_argument("--all", action="store_true")
             source.add_argument(
                 "--file", type=Path, help="One registered shard ID per line"
@@ -132,9 +152,22 @@ def cli(root, runners, version):
         if args.action != "status":
             options = vars(args).copy()
             file = options.pop("file", None)
+            manifest = options.pop("manifest", None)
             options.pop("all", None)
-            if file:
-                options["keys"] = file.read_text().splitlines()
-            queue.manage(**options)
+            try:
+                if file:
+                    options["keys"] = file.read_text().splitlines()
+                if manifest:
+                    records = json.loads(
+                        manifest.read_text(), object_pairs_hook=_unique_object
+                    )
+                    if not isinstance(records, dict):
+                        raise ValueError(
+                            "Expected a JSON map of shard IDs to parameter objects"
+                        )
+                    options["records"] = records
+                queue.manage(**options)
+            except (OSError, ValueError, TypeError) as error:
+                parser.error(str(error))
         print(json.dumps(queue.status(), indent=2))
     return 0
