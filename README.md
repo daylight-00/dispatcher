@@ -104,6 +104,29 @@ Both commands also accept `--file ids.txt` with one shard ID per line. Omitting 
 - If a withdrawn task loses its lease, it stays out of rotation. Restoring a completed task never runs it again. Withdrawing a failed ID unblocks its siblings. Restoring the failed ID reinstates its failure until `retry`.
 - Pause, release approval and global drain remain independent of removal. Use `pause` to put all work in a campaign on temporary hold.
 
+### Adjust the concurrency of a named resource
+
+By default each nonempty `exclusive` key has one slot across all campaigns and
+workers. A pool owner may increase the capacity of a key that represents
+interchangeable slots, such as a group of independent compute tasks. Keep the
+default for keys protecting a single writer, file, or device.
+
+```bash
+python project_pool.py capacity 4 lane0 lane1 lane2
+python project_pool.py status
+python project_pool.py capacity 1 lane0 lane1 lane2
+```
+
+The first command allows four simultaneous claims **per named key**. The last
+command restores the default. The Python equivalent for a single update is
+`queue.set_capacities({"lane0": 4, "lane1": 4, "lane2": 4})`. Every key must
+already occur in a registered campaign. Limits are checked and recorded in one
+owner transaction. The policy applies at reservation time and leaves the
+campaign digest and completed tasks intact. Lowering a limit lets current tasks
+finish. Any still-running worker from the previous release continues to use its
+one-slot rule. Updated workers count claims from both versions. The per-key
+capacity is independent of cache publication, readiness and Slurm allocations.
+
 ### Supply parameters after worker startup
 
 Install a `ParameterizedRunner` before starting the pool. It accepts new shard IDs and data through the catalog. The project supplies a validator and a fixed command builder. Here a worker can receive new batch sizes while running.
@@ -193,7 +216,7 @@ previously unkeyed shards. Existing catalog definitions retain their hashes.
 ## Behaviour
 
 - Each campaign has an immutable task list and SHA-256 digest. Add another named campaign for more shards. Each runner/key pair is unique within the pool. A key file has one ID per line. The optional runner resolve callback can admit new IDs at runtime. Use content-addressed IDs and validate immutable inputs in the child. Never accept arbitrary commands from the catalog.
-- Workers read the catalog at each reservation under the same directory-rename mutex as the controller. Lower priority numbers run first. Ties use insertion order. In-flight claims finish before their GPU takes another task. The optional ready callback must be cheap, deterministic and free of side effects. Shared nonempty exclusive keys serialize work even across campaigns.
+- Workers read the catalog at each reservation under the same directory-rename mutex as the controller. Lower priority numbers run first. Ties use insertion order. In-flight claims finish before their GPU takes another task. The optional ready callback must be cheap, deterministic and free of side effects. Shared nonempty exclusive keys serialize work across campaigns by default.
 - Gated runners stay held until the owner calls `authorize NAME SHA256`. Pause is independent. The adapter must verify that release digest against its own evidence before any protected data access. The token is a public record of authorization.
 - Failure blocks subsequent claims for that campaign. Other campaigns continue. Use `retry NAME` after reviewing logs. It clears failed entries only. Interrupted claims are retried after local process leases close or remote Slurm accounting confirms termination. Missing accounting leaves ownership intact. Terminal state survives the last worker exiting. Check events.jsonl and attempt logs in runtime. Side effects must be safe to repeat if a node dies after output publication and before completion.
 - `drain` stops new claims globally and `undrain` reopens the pool. Send SIGUSR1 to the batch supervisor to drain one worker. Use exec in the batch script. Tasks must fit the remaining time indicated by SLURM_JOB_END_TIME. Set conservative per-shard minimums including a signal margin. The worker honours CUDA_VISIBLE_DEVICES. By default it exits when no running or eligible work remains. Adding a campaign does not submit a job or wake an exited allocation.

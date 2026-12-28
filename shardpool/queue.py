@@ -194,8 +194,58 @@ class Queue:
                 if uid in keys:
                     raise ValueError("Unknown or duplicate shard")
                 keys[uid] = name
+        self._check_capacities(data, data.get("capacities", {}))
         self.cached = raw, data, keys
         return data
+
+    @staticmethod
+    def _check_capacities(catalog, values):
+        if not isinstance(values, dict):
+            raise TypeError("Expected a resource capacity map")
+        if not values:
+            return
+        resources = {
+            task[1]
+            for c in catalog["campaigns"].values()
+            for task in c["spec"]["tasks"].values()
+            if task[1]
+        }
+        for name, count in values.items():
+            if name not in resources or type(count) is not int or count < 1:
+                raise ValueError(f"Invalid resource or capacity: {name!r}")
+
+    def set_capacities(self, capacities):
+        """Set owner-controlled limits for named resources across all campaigns."""
+        if os.geteuid() != self.root.stat().st_uid:
+            raise PermissionError("Only the owner may manage resource capacities")
+        with self.session.mutex():
+            self.catalog()
+            data = json.loads(self.cached[0])
+            self._check_capacities(data, capacities)
+            limits = data.setdefault("capacities", {})
+            changes = {}
+            for name, value in capacities.items():
+                before = limits.get(name, 1)
+                if value == before:
+                    continue
+                changes[name] = [before, value]
+                if value == 1:
+                    limits.pop(name)
+                else:
+                    limits[name] = value
+            if not changes:
+                return
+            if not limits:
+                data.pop("capacities")
+            data["history"].append(
+                {
+                    "action": "capacity",
+                    "time": time.time(),
+                    "user": self.session.worker["user"],
+                    "changes": changes,
+                }
+            )
+            publish(self.control, data)
 
     def read(self):
         return self._snapshot()[1]
@@ -426,6 +476,11 @@ class Queue:
                 }
             return {
                 "drain": catalog["drain"],
+                **(
+                    {"capacities": dict(catalog["capacities"])}
+                    if catalog.get("capacities")
+                    else {}
+                ),
                 "campaigns": result,
                 "active": {
                     key: [v["job"], v["device"]] for key, v in state["busy"].items()
@@ -452,7 +507,8 @@ class Queue:
             for uid, actor in lost.items():
                 self.event("interrupted", uid, actor)
             busy = state["busy"]
-            occupied = {v["exclusive"] for v in busy.values() if v["exclusive"]}
+            capacities = catalog.get("capacities", {})
+            occupied = Counter(v["exclusive"] for v in busy.values() if v["exclusive"])
             active_caches = set()
             for uid, actor in busy.items():
                 spec = catalog["campaigns"][actor["campaign"]]["spec"]
@@ -495,7 +551,11 @@ class Queue:
                         key in excluded[name]
                         or uid in used
                         or task.seconds > seconds
-                        or task.exclusive in occupied
+                        or (
+                            task.exclusive
+                            and occupied[task.exclusive]
+                            >= capacities.get(task.exclusive, 1)
+                        )
                     ):
                         continue
                     # Same prerequisite, one probe per runner and transaction.
@@ -517,7 +577,7 @@ class Queue:
                             continue
                         active_caches.add(cache)
                     if task.exclusive:
-                        occupied.add(task.exclusive)
+                        occupied[task.exclusive] += 1
                     device = devices[len(claims)]
                     attempt = f"{self.session.worker['token']}-{time.time_ns()}"
                     claim = Claim(

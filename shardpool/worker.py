@@ -122,6 +122,9 @@ def cli(root, runners, version):
         action="store_true",
         help="Keep polling an empty pool until drain or the Slurm allocation ends.",
     )
+    capacity = cmd.add_parser("capacity")
+    capacity.add_argument("count", type=int)
+    capacity.add_argument("resources", nargs="+")
     for action in (
         "pause",
         "resume",
@@ -187,7 +190,12 @@ def cli(root, runners, version):
         if args.action == "history":
             print(json.dumps(queue.catalog()["history"], indent=2))
             return 0
-        if args.action != "status":
+        if args.action == "capacity":
+            try:
+                queue.set_capacities(dict.fromkeys(args.resources, args.count))
+            except (OSError, TypeError, ValueError, RuntimeError) as error:
+                parser.error(str(error))
+        elif args.action != "status":
             options = vars(args).copy()
             file = options.pop("file", None)
             manifest = options.pop("manifest", None)
