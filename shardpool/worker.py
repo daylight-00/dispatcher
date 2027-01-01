@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import select
 import signal
 import subprocess
 import time
@@ -25,6 +26,8 @@ def _launch(queue, group, resources, cpus, clients):
         clients.pop(device).close()
         client = None
     commands = [list(queue.command(c)) for c in group]
+    if config is None and not commands[0]:
+        raise ValueError("Empty command")
     env = dict(
         os.environ, CUDA_VISIBLE_DEVICES=device if resources.kind == "gpu" else ""
     )
@@ -57,6 +60,20 @@ def _launch(queue, group, resources, cpus, clients):
     return client
 
 
+def _wait(live, poll):
+    clients = [proc for _, proc in live.values() if isinstance(proc, Client)]
+    if not clients:
+        time.sleep(poll)
+        return
+    timeout = min(poll, max(0, min(c.deadline for c in clients) - time.monotonic()))
+    select.select(
+        [c.proc.stdout for c in clients],
+        [c.proc.stdin for c in clients if c.pending],
+        [],
+        timeout,
+    )
+
+
 def work(queue, devices, end, *, poll=1, wait_for_work=False, resources=DEFAULT_GPU):
     affinity = bindings(devices, resources)
     clients = {}
@@ -83,7 +100,9 @@ def work(queue, devices, end, *, poll=1, wait_for_work=False, resources=DEFAULT_
             for (claim, _), rc in zip(
                 finished, queue.complete_many(finished), strict=True
             ):
-                print("finish", claim.key, rc, flush=True)
+                print(
+                    "finish", claim.key, rc if rc is not None else "retry", flush=True
+                )
                 failed |= bool(rc)
             if not live and (draining or time.time() >= end):
                 return int(failed)
@@ -115,14 +134,20 @@ def work(queue, devices, end, *, poll=1, wait_for_work=False, resources=DEFAULT_
                         continue
                     live[device] = (group, proc)
                     for claim in group:
-                        print("start", claim.key, device, claim.attempt, flush=True)
+                        print(
+                            "start",
+                            claim.key,
+                            device,
+                            queue.runtime / "logs" / (claim.attempt + ".log"),
+                            flush=True,
+                        )
             if launched_error and not live:
                 # Check other campaigns now. Failed claims require explicit retry.
                 idle_polls = 1
                 continue
             if live or queue.waiting_for_cache:
                 idle_polls = 1
-                time.sleep(poll)
+                _wait(live, poll)
                 continue
             if queue.drain_requested:
                 return int(failed)
@@ -165,7 +190,12 @@ def cli(root, runners, version, *, journal=False):
     audit = cmd.add_parser("audit")
     audit.add_argument("name")
     audit.add_argument("--quarantine", action="store_true")
-    for action in ("init", "status", "accounting", "history"):
+    cmd.add_parser("accounting").add_argument(
+        "--allocations",
+        type=Path,
+        help="JSON object of job ID to allocated GPU-seconds",
+    )
+    for action in ("init", "status", "history"):
         cmd.add_parser(action)
     wait = cmd.add_parser("wait", help="Show or change idle waiting for one allocation")
     wait.add_argument("job", help="Slurm job ID")
@@ -253,8 +283,10 @@ def cli(root, runners, version, *, journal=False):
                 bindings(devices, resources)
             except ValueError as error:
                 parser.error(str(error))
+            if not 0 < args.poll <= 60:
+                parser.error("Expected poll interval in (0, 60]")
             if (
-                not 0 < args.poll <= 60
+                not os.environ.get("SLURM_JOB_END_TIME", "").isdecimal()
                 or not job.isdecimal()
                 or not all(devices)
                 or len(set(devices)) != len(devices)
@@ -269,7 +301,17 @@ def cli(root, runners, version, *, journal=False):
                 resources=resources,
             )
         if args.action == "accounting":
-            print(json.dumps(queue.accounting(), indent=2))
+            try:
+                allocations = (
+                    json.loads(
+                        args.allocations.read_text(), object_pairs_hook=_unique_object
+                    )
+                    if args.allocations
+                    else {}
+                )
+                print(json.dumps(queue.accounting(allocations), indent=2))
+            except (ValueError, TypeError, OSError) as error:
+                parser.error(str(error))
             return 0
         if args.action == "audit":
             try:

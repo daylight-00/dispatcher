@@ -1,10 +1,11 @@
 """Read-only measurements from attempt events, independent of experiment data."""
 
 import json
+import math
 from collections import defaultdict
 
 
-def report(runtime):
+def report(path, size, allocations):
     def counters():
         return {
             "attempts": 0,
@@ -18,12 +19,12 @@ def report(runtime):
         }
 
     jobs, campaigns = defaultdict(counters), defaultdict(counters)
-    path = runtime / "events.jsonl"
     pending, finished = set(), set()
-    if path.exists():
-        with path.open() as stream:
-            for line in stream:
-                if not line.endswith("\n"):
+    if size:
+        with path.open("rb") as stream:
+            while stream.tell() < size:
+                line = stream.readline()
+                if stream.tell() > size or not line.endswith(b"\n"):
                     raise ValueError("Incomplete event, retry when the writer finishes")
                 e = json.loads(line)
                 action = e["action"]
@@ -51,6 +52,20 @@ def report(runtime):
                     row["cpu_seconds"] += seconds * e.get("cpus", 0)
                     if e.get("retries", 0):
                         row["retry_slot_seconds"] += seconds
+    if not isinstance(allocations, dict):
+        raise TypeError("Expected allocated GPU-seconds by job")
+    for job, seconds in allocations.items():
+        if (
+            not isinstance(job, str)
+            or not job.isdecimal()
+            or type(seconds) not in (int, float)
+            or not math.isfinite(seconds)
+            or seconds < 0
+        ):
+            raise ValueError("Invalid job ID or allocated GPU-seconds")
+        row = jobs[job]
+        row["allocated_gpu_seconds"] = seconds
+        row["unattributed_gpu_seconds"] = seconds - row["gpu_seconds"]
     return {
         "jobs": dict(jobs),
         "campaigns": dict(campaigns),

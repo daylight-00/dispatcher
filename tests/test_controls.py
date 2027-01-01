@@ -61,6 +61,12 @@ class Controls(unittest.TestCase):
         self.assertEqual(cost["open_attempts"], 0)
         self.assertGreater(row["retry_slot_seconds"], 0)
         self.assertGreaterEqual(row["gpu_seconds"], row["retry_slot_seconds"])
+        job = q.accounting({"123": 100})["jobs"]["123"]
+        self.assertAlmostEqual(
+            job["unattributed_gpu_seconds"] + row["gpu_seconds"], 100
+        )
+        with self.assertRaises(ValueError):
+            q.accounting({"123": -1})
 
     def test_validator_and_quarantine(self):
         outputs = {"a", "b"}
@@ -85,6 +91,8 @@ class Controls(unittest.TestCase):
     def test_batch_rejects_duplicate_without_partial_commit(self):
         q = self.pool()
         (c,) = q.reserve(["0"], 10)
+        with self.assertRaises(TypeError):
+            q.complete(c, None)
         with self.assertRaises(RuntimeError):
             q.complete_many([(c, 0), (c, 0)])
         self.assertEqual(len(q.read()["busy"]), 1)

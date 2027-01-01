@@ -373,6 +373,7 @@ class Queue:
             for uid, actor in data[category].items():
                 if (
                     uid in seen
+                    or not isinstance(actor, dict)
                     or keys.get(uid) != actor["campaign"]
                     or actor["manifest"]
                     != catalog["campaigns"][actor["campaign"]]["sha256"]
@@ -595,7 +596,7 @@ class Queue:
         """Resolve only a claimed ID against its pinned runner and input record."""
         reg = self.runners[claim.runner]
         if isinstance(reg, ParameterizedRunner):
-            return reg.command(claim.shard, claim.params, claim.release)
+            return reg.command(claim.shard, copy.deepcopy(claim.params), claim.release)
         return reg.command(claim.shard, claim.release)
 
     def reserve(self, devices, seconds, *, resources=DEFAULT_GPU, batch=False):
@@ -753,10 +754,12 @@ class Queue:
                     self.event("claim", claim.key, busy[claim.key])
             return claims
 
-    def accounting(self):
+    def accounting(self, allocations=None):
+        path = self.runtime / "events.jsonl"
         with self.session.mutex():
             self.catalog()
-            return report(self.runtime)
+            size = path.stat().st_size if path.exists() else 0
+        return report(path, size, {} if allocations is None else allocations)
 
     def _valid(self, claim):
         if claim.cache_key and not cache_ready(
@@ -828,7 +831,11 @@ class Queue:
 
     def complete_many(self, results):
         """Commit a batch atomically. None marks a scheduled retry."""
-        checked = [(claim, rc, rc != 0 or self._valid(claim)) for claim, rc in results]
+        checked = []
+        for claim, rc in results:
+            if type(rc) is not int:
+                raise TypeError("Expected integer exit status")
+            checked.append((claim, rc, rc != 0 or self._valid(claim)))
         if not checked:
             return []
         with self.session.mutex():
