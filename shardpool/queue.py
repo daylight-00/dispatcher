@@ -169,6 +169,7 @@ class Queue:
         self.root = Path(root)
         self.runtime = self.root / "runtime"
         self.control = self.root / "catalog.json"
+        self.wait_table = self.root / "wait.json"
         self.state = self.runtime / "state.json"
         self.runners = dict(runners)
         self.job = job
@@ -220,6 +221,8 @@ class Queue:
         if self.journal:
             self.journal.path.touch(exist_ok=False)
         self._save({"busy": {}, "done": {}, "failed": {}})
+        # Replacing an existing file avoids negative path caching on NFS.
+        publish(self.wait_table, {})
         publish(
             self.control,
             {"version": self.version, "campaigns": {}, "history": [], "drain": False},
@@ -330,9 +333,26 @@ class Queue:
             raise ValueError("Expected a positive Slurm job ID")
         return self.root / "wait" / f"{job}.json"
 
+    def _wait_modes(self):
+        try:
+            raw = self.wait_table.read_bytes()
+        except FileNotFoundError:
+            return None  # Pre-0.5 pool with individual wait/<job>.json files.
+        modes = json.loads(raw)
+        if not isinstance(modes, dict):
+            raise ValueError("Invalid wait table")
+        for key, value in modes.items():
+            self._wait_path(key)
+            if value not in ("on", "off"):
+                raise ValueError(f"Invalid wait policy for job {key}")
+        return modes
+
     def wait_mode(self, job):
         """Read one allocation's override without changing the campaign catalog."""
         path = self._wait_path(job)
+        modes = self._wait_modes()
+        if modes is not None:
+            return modes.get(job, "default")
         try:
             mode = json.loads(path.read_bytes())
         except FileNotFoundError:
@@ -350,7 +370,14 @@ class Queue:
             raise ValueError("Expected on, off or default")
         with self.session.mutex():
             self.catalog()
-            if mode == "default":
+            modes = self._wait_modes()
+            if modes is not None:
+                if mode == "default":
+                    modes.pop(job, None)
+                else:
+                    modes[job] = mode
+                publish(self.wait_table, modes)
+            elif mode == "default":
                 path.unlink(missing_ok=True)
             else:
                 path.parent.mkdir(exist_ok=True)
