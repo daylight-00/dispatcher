@@ -63,6 +63,28 @@ The worker stops taking work on `drain`, SIGUSR1, SIGTERM or the Slurm deadline.
 Use `python project_pool.py drain` to finish active claims and release the
 allocation early when the worker is the last step of the batch script.
 
+### Change idle waiting for one Slurm job
+
+The pool owner can override the startup flag before or during an allocation.
+Use the numeric `SLURM_JOB_ID` shared by its workers.
+
+```bash
+python project_pool.py wait 12345 on       # Stay available when idle
+python project_pool.py wait 12345 off      # Exit when no eligible work remains
+python project_pool.py wait 12345 default  # Restore the startup flag
+python project_pool.py wait 12345          # Show the stored override
+```
+
+Workers check the override when idle, including after their last active task.
+Allow up to one idle polling interval for changes. Turning waiting off leaves
+running and eligible tasks alone. An exited worker cannot be revived.
+Drain requests, signals and the allocation deadline take precedence.
+
+Overrides are independent of the campaign catalog and survive a requeue of
+the same job ID. Clear them with `default` when done. In shared pools, give
+workers inherited read access to the owner-controlled `wait/` directory and
+its files. Older workers ignore overrides.
+
 ## Modify a live queue
 
 The owner can withdraw selected IDs or an entire campaign. These commands take effect at the next reservation. A claim already reserved on a GPU finishes normally. Workers leave completed outputs, cache files, logs and failure records in place.

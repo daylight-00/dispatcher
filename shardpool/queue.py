@@ -200,6 +200,37 @@ class Queue:
     def read(self):
         return self._snapshot()[1]
 
+    def _wait_path(self, job):
+        if not isinstance(job, str) or not re.fullmatch(r"[1-9][0-9]*", job):
+            raise ValueError("Expected a positive Slurm job ID")
+        return self.root / "wait" / f"{job}.json"
+
+    def wait_mode(self, job):
+        """Read one allocation's override without changing the campaign catalog."""
+        path = self._wait_path(job)
+        try:
+            mode = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            return "default"
+        if mode not in ("on", "off"):
+            raise ValueError(f"Invalid wait policy for job {job}")
+        return mode
+
+    def set_wait_mode(self, job, mode):
+        """Only the pool owner may publish or clear an allocation override."""
+        if os.geteuid() != self.root.stat().st_uid:
+            raise PermissionError("Only the owner may set wait policy")
+        path = self._wait_path(job)
+        if mode not in ("on", "off", "default"):
+            raise ValueError("Expected on, off or default")
+        with self.session.mutex():
+            self.catalog()
+            if mode == "default":
+                path.unlink(missing_ok=True)
+            else:
+                path.parent.mkdir(exist_ok=True)
+                publish(path, mode)
+
     def _snapshot(self):
         catalog = self.catalog()
         keys = self.cached[2]

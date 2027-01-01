@@ -82,9 +82,9 @@ class LiveTests(unittest.TestCase):
             self.assertEqual(cli(self.root, self.runners, "v1"), 0)
         return json.loads(stream.getvalue())
 
-    def start_waiting_worker(self):
+    def start_worker(self, wait_for_work=True):
         worker = multiprocessing.get_context("spawn").Process(
-            target=live_worker, args=(self.root, True)
+            target=live_worker, args=(self.root, wait_for_work)
         )
         worker.start()
 
@@ -104,7 +104,7 @@ class LiveTests(unittest.TestCase):
         self.fail(f"Campaign {name} did not reach {state}")
 
     def test_wait_for_work_across_idle_gaps_and_drain(self):
-        worker = self.start_waiting_worker()
+        worker = self.start_worker()
         for name in ("extra", "end"):
             self.call("add", name, "fixed", "--keys", name, "--hold")
             time.sleep(0.1)
@@ -116,7 +116,7 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(worker.exitcode, 0)
 
     def test_wait_after_failure_preserves_status_and_accepts_other_work(self):
-        worker = self.start_waiting_worker()
+        worker = self.start_worker()
         for key in ("missing", "error"):
             self.call("add", key, "broken", "--keys", key)
             self.wait_for_campaign(key, "failed")
@@ -129,6 +129,72 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(failed["broken/missing"]["rc"], 127)
         self.assertEqual(failed["broken/error"]["rc"], 5)
         self.assertEqual(len(list((self.q.runtime / "logs").iterdir())), 3)
+
+    def test_turn_waiting_on_while_busy_and_restore_default(self):
+        self.call("add", "base", "fixed", "--keys", "first")
+        worker = self.start_worker(wait_for_work=False)
+        self.wait_for_campaign("base", "busy")
+        self.call("wait", "777", "on")
+        (self.root / "continue").touch()
+        self.wait_for_campaign("base", "done")
+        worker.join(0.15)
+        self.assertTrue(worker.is_alive())
+        self.call("add", "later", "fixed", "--keys", "extra")
+        self.wait_for_campaign("later", "done")
+        self.call("wait", "777", "default")
+        worker.join(5)
+        self.assertEqual(worker.exitcode, 0)
+
+    def test_off_finishes_active_and_eligible_work(self):
+        self.call("add", "base", "fixed", "--keys", "first", "extra")
+        worker = self.start_worker()
+        self.wait_for_campaign("base", "busy")
+        self.call("wait", "777", "off")
+        (self.root / "continue").touch()
+        worker.join(5)
+        self.assertEqual(worker.exitcode, 0)
+        self.assertEqual(self.q.status()["campaigns"]["base"]["done"], 2)
+
+    def test_wait_policy_is_scoped_and_does_not_edit_catalog(self):
+        before = self.q.control.read_bytes()
+        self.assertEqual(self.call("wait", "777"), {"job": "777", "mode": "default"})
+        self.call("wait", "778", "off")
+        self.call("wait", "777", "on")
+        self.assertEqual(self.call("wait", "777")["mode"], "on")
+        self.assertEqual(self.call("wait", "778")["mode"], "off")
+        self.call("wait", "777", "default")
+        self.assertEqual(self.call("wait", "777")["mode"], "default")
+        self.assertEqual(self.q.control.read_bytes(), before)
+        worker = self.start_worker()
+        worker.join(0.3)
+        self.assertTrue(worker.is_alive())
+        self.call("wait", "777", "off")
+        worker.join(5)
+        self.assertEqual(worker.exitcode, 0)
+
+    def test_wait_override_never_overrides_drain_or_deadline(self):
+        self.call("wait", "777", "on")
+        with (
+            Queue(self.root, self.runners, "v1", "777") as q,
+            patch("shardpool.worker.time.sleep") as sleep,
+        ):
+            self.assertEqual(work(q, ["0"], time.time() - 1), 0)
+            self.q.manage("drain")
+            self.assertEqual(work(q, ["0"], time.time() + 5), 0)
+            sleep.assert_not_called()
+
+    def test_wait_policy_validation_and_ownership(self):
+        for job in ("", "0", "-1", "1/2", "../catalog", "001", "1.2"):
+            with self.assertRaises(ValueError):
+                self.q.set_wait_mode(job, "on")
+        with self.assertRaises(ValueError):
+            self.q.set_wait_mode("777", "invalid")
+        with (
+            patch("os.geteuid", return_value=os.geteuid() + 1),
+            self.assertRaises(PermissionError),
+        ):
+            self.q.set_wait_mode("777", "on")
+        self.assertEqual(self.q.wait_mode("777"), "default")
 
     def test_idle_backoff_reads_catalog_once_per_reservation(self):
         now = 0

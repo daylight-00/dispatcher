@@ -78,7 +78,10 @@ def work(queue, devices, end, *, poll=1, wait_for_work=False):
                 idle_polls = 1
                 time.sleep(poll)
                 continue
-            if not wait_for_work or queue.drain_requested:
+            if queue.drain_requested:
+                return int(failed)
+            mode = queue.wait_mode(queue.job) if queue.job else "default"
+            if mode == "off" or (mode == "default" and not wait_for_work):
                 return int(failed)
             # Back off shared filesystem access, but check signals every poll.
             for _ in range(idle_polls):
@@ -110,6 +113,9 @@ def cli(root, runners, version):
     cmd = parser.add_subparsers(dest="action", required=True)
     for action in ("init", "status", "drain", "undrain", "history"):
         cmd.add_parser(action)
+    wait = cmd.add_parser("wait", help="Show or change idle waiting for one allocation")
+    wait.add_argument("job", help="Slurm job ID")
+    wait.add_argument("mode", nargs="?", choices=("on", "off", "default"))
     worker = cmd.add_parser("worker")
     worker.add_argument(
         "--wait-for-work",
@@ -155,6 +161,15 @@ def cli(root, runners, version):
         queue.init()
         return 0
     with queue:
+        if args.action == "wait":
+            try:
+                if args.mode is not None:
+                    queue.set_wait_mode(args.job, args.mode)
+                mode = queue.wait_mode(args.job)
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
+            print(json.dumps({"job": args.job, "mode": mode}))
+            return 0
         if args.action == "worker":
             devices = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
             if (
