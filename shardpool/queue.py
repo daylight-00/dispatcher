@@ -9,11 +9,13 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from graphlib import TopologicalSorter
 from pathlib import Path
 
 from .accounting import report
 from .cache import cache_ready
 from .journal import Journal
+from .resident import Resident
 from .resources import DEFAULT_GPU, Resources
 from .storage import Session, publish
 
@@ -39,13 +41,18 @@ class Shard:
     cache_key: str = ""
     ready_key: str = ""
     resources: Resources = DEFAULT_GPU
+    after: tuple[str, ...] = ()
 
     @classmethod
     def decode(cls, row):
         if len(row) < 5:
             return cls(*row)
         kind, cpus, memory, gpu, labels = row[4]
-        return cls(*row[:4], Resources(kind, cpus, memory, gpu, tuple(labels)))
+        return cls(
+            *row[:4],
+            Resources(kind, cpus, memory, gpu, tuple(labels)),
+            tuple(row[5]) if len(row) > 5 else (),
+        )
 
     def describe(self):
         if type(self.seconds) is not int or self.seconds <= 0:
@@ -62,12 +69,16 @@ class Shard:
             fields.append(identifier(self.ready_key))
         if not isinstance(self.resources, Resources):
             raise TypeError("Expected Resources")
-        if self.resources != DEFAULT_GPU:
+        if not isinstance(self.after, tuple) or len(set(self.after)) != len(self.after):
+            raise ValueError("Expected distinct prerequisites")
+        if self.resources != DEFAULT_GPU or self.after:
             r = self.resources
             fields += [""] * (4 - len(fields))
             fields.append(
                 [r.kind, r.cpus, r.memory_mb, r.gpu_memory_mb, list(r.labels)]
             )
+        if self.after:
+            fields.append([identifier(key) for key in self.after])
         return fields
 
 
@@ -82,6 +93,7 @@ class Runner:
     validate: Callable[["Claim"], bool] | None = None
     retry_codes: tuple[int, ...] = ()
     max_retries: int = 0
+    resident: Resident | None = None
 
     def describe(self, key):
         identifier(key)
@@ -107,6 +119,7 @@ class ParameterizedRunner:
     validate: Callable[["Claim"], bool] | None = None
     retry_codes: tuple[int, ...] = ()
     max_retries: int = 0
+    resident: Resident | None = None
 
     def describe(self, key, params):
         identifier(key)
@@ -122,10 +135,17 @@ def _tasks(reg, keys, records):
     if isinstance(reg, ParameterizedRunner):
         if not isinstance(records, dict) or set(records) != set(keys):
             raise ValueError("Expected a manifest with exactly one record per shard")
-        return {k: reg.describe(k, records[k]) for k in keys}
-    if records is not None:
-        raise ValueError("This runner does not accept parameter records")
-    return {k: reg.describe(k) for k in keys}
+        tasks = {k: reg.describe(k, records[k]) for k in keys}
+    else:
+        if records is not None:
+            raise ValueError("This runner does not accept parameter records")
+        tasks = {k: reg.describe(k) for k in keys}
+    edges = {key: row[5] for key, row in tasks.items() if len(row) > 5}
+    if edges:
+        if any(parent not in tasks for parents in edges.values() for parent in parents):
+            raise ValueError("Unknown prerequisite in campaign")
+        TopologicalSorter(edges).prepare()
+    return tasks
 
 
 @dataclass(frozen=True)
@@ -168,6 +188,14 @@ class Queue:
             ):
                 raise ValueError(
                     "Specify failure codes and a positive retry limit together"
+                )
+            if runner.resident is not None:
+                if not isinstance(runner.resident, Resident):
+                    raise TypeError("Expected Resident")
+                definitions["resident/" + name] = (
+                    runner.resident.command,
+                    runner.resident.timeout,
+                    runner.resident.batch_size,
                 )
             if runner.validate is not None or runner.retry_codes:
                 definitions["policy/" + name] = (
@@ -570,7 +598,7 @@ class Queue:
             return reg.command(claim.shard, claim.params, claim.release)
         return reg.command(claim.shard, claim.release)
 
-    def reserve(self, devices, seconds, *, resources=DEFAULT_GPU):
+    def reserve(self, devices, seconds, *, resources=DEFAULT_GPU, batch=False):
         self.waiting_for_cache = False
         if not devices:
             return []
@@ -611,20 +639,23 @@ class Queue:
             }
 
             claims = []
+            groups = {}
             order = sorted(
                 catalog["campaigns"].items(),
                 key=lambda item: (item[1]["priority"], item[1]["order"]),
             )
             for name, c in order:
-                if self.drain_requested or len(claims) == len(devices):
+                if self.drain_requested or len(groups) == len(devices):
                     break
                 if name in blocked or self.blocked(c):
                     continue
                 runner = c["spec"]["runner"]
                 reg = self.runners[runner]
                 records = c["spec"].get("records")
+                limit = reg.resident.batch_size if batch and reg.resident else 1
+                space = 0
                 for key in c["spec"]["keys"]:
-                    if len(claims) == len(devices):
+                    if len(groups) == len(devices) and not space:
                         break
                     uid = runner + "/" + key
                     if uid in state["done"] or key in excluded[name] or uid in busy:
@@ -635,6 +666,9 @@ class Queue:
                             uid in state["failed"]
                             and not state["failed"][uid].get("retry")
                         )
+                        or any(
+                            runner + "/" + k not in state["done"] for k in task.after
+                        )
                         or task.seconds > seconds
                         or not resources.accepts(task.resources)
                         or (
@@ -644,6 +678,21 @@ class Queue:
                         )
                     ):
                         continue
+                    if len(groups) < len(devices):
+                        device = devices[len(groups)]
+                    else:
+                        device = next(
+                            (
+                                d
+                                for d, g in groups.items()
+                                if g[0].campaign == name
+                                and g[0].cache_key == task.cache_key
+                                and len(g) < limit
+                            ),
+                            None,
+                        )
+                        if device is None:
+                            continue
                     # Same prerequisite, one probe per runner and transaction.
                     group = (runner, task.ready_key or key, bool(task.ready_key))
                     if group not in readiness:
@@ -664,7 +713,6 @@ class Queue:
                         active_caches.add(cache)
                     if task.exclusive:
                         occupied[task.exclusive] += 1
-                    device = devices[len(claims)]
                     attempt = f"{self.session.worker['token']}-{time.time_ns()}"
                     claim = Claim(
                         name,
@@ -691,6 +739,14 @@ class Queue:
                         "manifest": c["sha256"],
                     }
                     claims.append(claim)
+                    if device not in groups:
+                        groups[device] = []
+                        space += limit
+                    groups[device].append(claim)
+                    space -= 1
+            for group in groups.values():
+                for claim in group:
+                    busy[claim.key]["batch_size"] = len(group)
             if claims or lost:
                 self._save(state)
                 for claim in claims:

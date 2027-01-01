@@ -9,11 +9,57 @@ import time
 from pathlib import Path
 
 from .queue import Queue
+from .resident import Client
 from .resources import DEFAULT_GPU, Resources, bind, bindings
+
+
+def _launch(queue, group, resources, cpus, clients):
+    claim = group[0]
+    device = claim.device
+    config = queue.runners[claim.runner].resident
+    scope = (claim.runner, claim.campaign, claim.release, claim.cache_key)
+    client = clients.get(device)
+    if client and (
+        config is None or client.scope != scope or client.proc.poll() is not None
+    ):
+        clients.pop(device).close()
+        client = None
+    commands = [list(queue.command(c)) for c in group]
+    env = dict(
+        os.environ, CUDA_VISIBLE_DEVICES=device if resources.kind == "gpu" else ""
+    )
+    env.pop("SHARDPOOL_CACHE_DIR", None)
+    if claim.cache_key:
+        env["SHARDPOOL_CACHE_DIR"] = str(
+            queue.runtime.absolute() / "cache" / claim.cache_key
+        )
+    lease = queue.session.session.fileno()
+    log = queue.runtime / "logs" / (claim.attempt + ".log")
+    if config is None:
+        with log.open("xb") as stream:
+            return subprocess.Popen(
+                bind(commands[0], cpus, env),
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                pass_fds=(lease,),
+                start_new_session=True,
+                env=env,
+            )
+    if client is None:
+        client = clients[device] = Client(
+            config, scope, cpus, env, lease, log.with_suffix(".resident.log")
+        )
+    for c in group:
+        (log.parent / (c.attempt + ".log")).write_text(
+            "Resident stderr: " + client.log.name + "\n"
+        )
+    client.submit(group, commands)
+    return client
 
 
 def work(queue, devices, end, *, poll=1, wait_for_work=False, resources=DEFAULT_GPU):
     affinity = bindings(devices, resources)
+    clients = {}
     live = {}
     failed = False
     draining = False
@@ -27,11 +73,12 @@ def work(queue, devices, end, *, poll=1, wait_for_work=False, resources=DEFAULT_
     try:
         while True:
             finished = []
-            for gpu, (claim, proc) in list(live.items()):
+            for gpu, (group, proc) in list(live.items()):
                 rc = proc.poll()
                 if rc is None:
                     continue
-                finished.append((claim, rc))
+                codes = rc if isinstance(proc, Client) else [rc]
+                finished.extend(zip(group, codes, strict=True))
                 del live[gpu]
             for (claim, _), rc in zip(
                 finished, queue.complete_many(finished), strict=True
@@ -43,33 +90,16 @@ def work(queue, devices, end, *, poll=1, wait_for_work=False, resources=DEFAULT_
             launched_error = False
             free = [d for d in devices if d not in live]
             if free and not draining:
+                groups = {}
                 for claim in queue.reserve(
-                    free, end - time.time(), resources=resources
+                    free, end - time.time(), resources=resources, batch=True
                 ):
-                    log = queue.runtime / "logs" / (claim.attempt + ".log")
+                    groups.setdefault(claim.device, []).append(claim)
+                for device, group in groups.items():
                     try:
-                        command = list(queue.command(claim))
-                        env = dict(
-                            os.environ,
-                            CUDA_VISIBLE_DEVICES=claim.device
-                            if resources.kind == "gpu"
-                            else "",
+                        proc = _launch(
+                            queue, group, resources, affinity.get(device), clients
                         )
-                        command = bind(command, affinity.get(claim.device), env)
-                        env.pop("SHARDPOOL_CACHE_DIR", None)
-                        if claim.cache_key:
-                            env["SHARDPOOL_CACHE_DIR"] = str(
-                                queue.runtime.absolute() / "cache" / claim.cache_key
-                            )
-                        with log.open("xb") as stream:
-                            proc = subprocess.Popen(
-                                command,
-                                stdout=stream,
-                                stderr=subprocess.STDOUT,
-                                pass_fds=(queue.session.session.fileno(),),
-                                start_new_session=True,
-                                env=env,
-                            )
                     except (
                         OSError,
                         ValueError,
@@ -77,12 +107,15 @@ def work(queue, devices, end, *, poll=1, wait_for_work=False, resources=DEFAULT_
                         KeyError,
                         RuntimeError,
                     ) as exc:
-                        print("launch failed", claim.key, repr(exc), flush=True)
-                        failed |= bool(queue.complete(claim, 127))
+                        if device in clients:
+                            clients.pop(device).close()
+                        print("launch failed", device, repr(exc), flush=True)
+                        failed |= any(queue.complete_many([(c, 127) for c in group]))
                         launched_error = True
                         continue
-                    live[claim.device] = (claim, proc)
-                    print("start", claim.key, claim.device, log, flush=True)
+                    live[device] = (group, proc)
+                    for claim in group:
+                        print("start", claim.key, device, claim.attempt, flush=True)
             if launched_error and not live:
                 # Check other campaigns now. Failed claims require explicit retry.
                 idle_polls = 1
@@ -105,9 +138,12 @@ def work(queue, devices, end, *, poll=1, wait_for_work=False, resources=DEFAULT_
             idle_polls = min(2 * idle_polls, 4)
     finally:
         for _, proc in live.values():
-            if proc.poll() is None:
-                proc.terminate()
-            proc.wait()
+            if not isinstance(proc, Client):
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.wait()
+        for client in clients.values():
+            client.close()
         for s, handler in previous.items():
             signal.signal(s, handler)
 
@@ -135,6 +171,7 @@ def cli(root, runners, version, *, journal=False):
     wait.add_argument("job", help="Slurm job ID")
     wait.add_argument("mode", nargs="?", choices=("on", "off", "default"))
     worker = cmd.add_parser("worker")
+    worker.add_argument("--poll", type=float, default=1.0)
     worker.add_argument("--cpu-slots", type=int)
     worker.add_argument("--cpus-per-slot", type=int)
     worker.add_argument("--memory-mb", type=int, default=0)
@@ -217,7 +254,8 @@ def cli(root, runners, version, *, journal=False):
             except ValueError as error:
                 parser.error(str(error))
             if (
-                not job.isdecimal()
+                not 0 < args.poll <= 60
+                or not job.isdecimal()
                 or not all(devices)
                 or len(set(devices)) != len(devices)
             ):
@@ -226,6 +264,7 @@ def cli(root, runners, version, *, journal=False):
                 queue,
                 devices,
                 int(os.environ["SLURM_JOB_END_TIME"]),
+                poll=args.poll,
                 wait_for_work=args.wait_for_work,
                 resources=resources,
             )
