@@ -104,6 +104,7 @@ def run_window(queue, claims, scratch, launch, wait, stop, end):
                         ) as exc:
                             print("launch failed", d, repr(exc), flush=True)
                             finish(group, [127] * len(group), started)
+                            break
                         else:
                             active[d] = (group, proc, started)
                 if not active:

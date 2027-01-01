@@ -131,6 +131,17 @@ class LocalTests(unittest.TestCase):
         self.assertEqual(len(q.read()["done"]), 1)
         self.assertFalse(q.read()["busy"])
 
+    def test_launch_failure_returns_other_ready_slots(self):
+        q = self.setup_pool()
+        with patch(
+            "shardpool.worker._launch", side_effect=OSError("unavailable")
+        ) as launch:
+            self.assertEqual(self.run_worker(q, ("0", "1")), 1)
+        self.assertEqual(launch.call_count, 1)
+        self.assertEqual(list(q.read()["failed"]), ["r/0"])
+        self.assertEqual(q.status()["campaigns"]["a"]["pending"], 5)
+        self.assertEqual(q.accounting()["open_attempts"], 0)
+
     def test_validation_failure_blocks_remaining(self):
         q = self.setup_pool(validate=lambda c: c.shard != "1")
         self.assertEqual(self.run_worker(q), 1)
