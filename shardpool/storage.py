@@ -6,6 +6,7 @@ import json
 import os
 import pwd
 import random
+import re
 import subprocess
 import time
 import uuid
@@ -29,6 +30,44 @@ def publish(path, data):
     tmp.replace(path)
 
 
+FINAL = {
+    "COMPLETED",
+    "CANCELLED",
+    "TIMEOUT",
+    "FAILED",
+    "NODE_FAIL",
+    "OUT_OF_MEMORY",
+    "BOOT_FAIL",
+    "DEADLINE",
+}
+
+
+def _controller_terminal(ids):
+    """Check exact job records when the accounting service is unreachable."""
+    confirmed = set()
+    deadline = time.monotonic() + 5
+    for job in sorted(ids):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            row = subprocess.run(
+                ["scontrol", "-o", "show", "job", job],
+                check=True,
+                text=True,
+                capture_output=True,
+                timeout=remaining,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if "\n" in row or not row.startswith(f"JobId={job} "):
+            continue
+        states = re.findall(r"(?:^|\s)JobState=(\S+)", row)
+        if len(states) == 1 and states[0] in FINAL:
+            confirmed.add(job)
+    return confirmed
+
+
 def terminal_jobs(jobs):
     """Missing, hidden or ambiguous accounting records never release ownership."""
     ids = {j for j in jobs if j.isdecimal()}
@@ -43,23 +82,13 @@ def terminal_jobs(jobs):
             timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
-        return set()
+        return _controller_terminal(ids)
     states = {}
     for line in result.stdout.splitlines():
         fields = line.split("|")
         if len(fields) >= 2 and fields[0] in ids and fields[1].strip():
             states.setdefault(fields[0], set()).add(fields[1].split()[0])
-    final = {
-        "COMPLETED",
-        "CANCELLED",
-        "TIMEOUT",
-        "FAILED",
-        "NODE_FAIL",
-        "OUT_OF_MEMORY",
-        "BOOT_FAIL",
-        "DEADLINE",
-    }
-    return {job for job, seen in states.items() if seen <= final}
+    return {job for job, seen in states.items() if seen <= FINAL}
 
 
 class Session:

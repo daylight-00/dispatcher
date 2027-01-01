@@ -266,7 +266,7 @@ def cli(root, runners, version, *, journal=False):
         type=Path,
         help="JSON object of job ID to allocated GPU-seconds",
     )
-    for action in ("init", "status", "history"):
+    for action in ("init", "status", "history", "recover"):
         cmd.add_parser(action)
     wait = cmd.add_parser("wait", help="Show or change idle waiting for one allocation")
     wait.add_argument("job", help="Slurm job ID")
@@ -384,6 +384,9 @@ def cli(root, runners, version, *, journal=False):
                 wait_for_work=args.wait_for_work,
                 resources=resources,
             )
+        if args.action == "recover":
+            print(json.dumps(queue.recover(), indent=2))
+            return 0
         if args.action == "accounting":
             try:
                 allocations = (

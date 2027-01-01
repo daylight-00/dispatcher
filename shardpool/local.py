@@ -25,9 +25,24 @@ def _publish_logs(directory, dest):
         tmp.unlink(missing_ok=True)
 
 
+def _permitted(queue, catalog, group, remaining):
+    # Claims hold their original capacity and priority. A drain for a different
+    # allocation must not cause work to be returned by this worker.
+    if catalog["drain"] or queue.job in catalog.get("draining_jobs", ()):
+        return False
+    campaign = catalog["campaigns"][group[0].campaign]
+    if queue.blocked(campaign):
+        return False
+    removed = campaign.get("removed", ())
+    tasks = campaign["spec"]["tasks"]
+    return all(
+        c.shard not in removed and Shard.decode(tasks[c.shard]).seconds <= remaining
+        for c in group
+    )
+
+
 def run_window(queue, claims, scratch, launch, wait, stop, end):
     """Run already leased requests. Only the shared pool commits completion."""
-    raw, catalog, _ = queue.cached
     waiting = defaultdict(deque)
     grouped = defaultdict(list)
     for c in claims:
@@ -68,22 +83,11 @@ def run_window(queue, claims, scratch, launch, wait, stop, end):
                     d for d, groups in waiting.items() if groups and d not in active
                 ]
                 if ready and not stopped:
-                    # Re-enter the shared scheduler on any owner policy change.
-                    stopped = stop() or queue.control.read_bytes() != raw
+                    catalog = queue.catalog()
                     for d in ready:
-                        if stopped or stop():
-                            stopped = True
-                            break
                         group = waiting[d][0]
-                        remaining = end - time.time()
-                        if any(
-                            Shard.decode(
-                                catalog["campaigns"][c.campaign]["spec"]["tasks"][
-                                    c.shard
-                                ]
-                            ).seconds
-                            > remaining
-                            for c in group
+                        if stop() or not _permitted(
+                            queue, catalog, group, end - time.time()
                         ):
                             stopped = True
                             break

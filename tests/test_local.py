@@ -100,6 +100,27 @@ class LocalTests(unittest.TestCase):
         self.assertEqual(q.accounting()["jobs"]["2"]["attempts"], 5)
         self.assertEqual(self.out.read_text().splitlines(), list(map(str, range(6))))
 
+    def test_drain_other_job_keeps_lease(self):
+        def validate(c):
+            if c.shard == "0":
+                q.manage("drain", job="99")
+            return True
+
+        q = self.setup_pool(validate=validate)
+        self.assertEqual(self.run_worker(q), 0)
+        self.assertNotIn('"returned"', (q.runtime / "events.jsonl").read_text())
+        self.assertEqual(len(q.read()["done"]), 6)
+
+    def test_pause_releases_pending(self):
+        def validate(c):
+            q.manage("pause", "a")
+            return True
+
+        q = self.setup_pool(validate=validate)
+        self.assertEqual(self.run_worker(q), 0)
+        self.assertEqual(q.status()["campaigns"]["a"]["pending"], 5)
+        self.assertEqual(q.accounting()["open_attempts"], 0)
+
     def test_signal_releases_tail(self):
         def validate(_):
             os.kill(os.getpid(), signal.SIGUSR1)

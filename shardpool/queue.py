@@ -651,6 +651,25 @@ class Queue:
             return reg.command(claim.shard, copy.deepcopy(claim.params), claim.release)
         return reg.command(claim.shard, claim.release)
 
+    def recover(self):
+        """Reconcile interrupted attempts without assigning any work."""
+        if os.geteuid() != self.root.stat().st_uid:
+            raise PermissionError("Only the owner may run recovery")
+        with self.session.mutex():
+            state = self._snapshot()[1]
+            lost = self._interrupted(state)
+            if lost:
+                self._save(state)
+                self.events(("interrupted", uid, actor) for uid, actor in lost.items())
+            return {"interrupted": sorted(lost), "busy": len(state["busy"])}
+
+    def _interrupted(self, state):
+        lost = self.session.reconcile(state)
+        for uid, actor in lost.items():
+            if actor.get("retries"):
+                state["failed"][uid] = dict(actor, retry=True)
+        return lost
+
     def reserve(self, devices, seconds, *, resources=DEFAULT_GPU, batch=False, depth=1):
         if type(depth) is not int or not 1 <= depth <= 256:
             raise ValueError("Expected local batch depth in 1..256")
@@ -665,10 +684,7 @@ class Queue:
             self.drain_requested = catalog["drain"] or self.job in catalog.get(
                 "draining_jobs", ()
             )
-            lost = self.session.reconcile(state)
-            for uid, actor in lost.items():
-                if actor.get("retries"):
-                    state["failed"][uid] = dict(actor, retry=True)
+            lost = self._interrupted(state)
 
             busy = state["busy"]
             capacities = catalog.get("capacities", {})
