@@ -10,7 +10,8 @@ The benchmark creates and deletes its own pool. It seeds 90% of the keys
 with synthetic receipts and warms the reader before timing five rounds.
 Each round claims one or four slots and completes all claims. The grouped
 case calls `complete_many` once per round. The table gives the median wall
-time in milliseconds per shard in a local x86-64 CPython 3.12.3 run.
+time in milliseconds per shard in a local x86-64 CPython 3.12.3 run
+with the 0.4 implementation.
 
 | Keys | One slot, snapshot | One slot, journal | Four slots, snapshot | Four slots, journal | Four slots, grouped journal |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -23,6 +24,26 @@ They exclude subprocess startup, task execution, shared storage latency
 and competing supervisors. A cold reader replays the full journal. Warm
 operations still scan task and receipt metadata. Check representative
 contention and shared filesystem behavior before choosing batch sizes.
+
+## Shared storage and local batches
+
+Two NFSv4 installations ran the same synthetic CPU worker with a shared
+journal, one slot, resident groups of four tasks and 48 tasks left in a
+21,736-key pool. Times below are milliseconds per task from worker start
+to exit, including process startup and log publication. Pool setup was
+excluded. Each configuration ran twice, in reverse order on the second
+pass. The entries are means. The two revisions were 4e0a4a7 and 77ef6d6.
+
+| Site | Previous direct | Incremental direct | Incremental, local depth 4 |
+| --- | ---: | ---: | ---: |
+| A | 180.01 | 131.35 | 30.73 |
+| B | 54.79 | 33.63 | 10.47 |
+
+Local depth four reserved up to 16 tasks at a time. The shared journal
+remained authoritative. The task handler only recorded keys and scratch
+paths. These results describe dispatch overhead for very short tasks.
+Shared storage load varied and the sample is small. For real workloads,
+measure worker utilization and time to redistribute pending work as well.
 
 ## Implementation choice
 

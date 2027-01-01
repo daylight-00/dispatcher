@@ -66,6 +66,29 @@ class HpcCliTests(unittest.TestCase):
         self.assertEqual(row["attempts"], 2)
         self.assertEqual(json.loads(self.cmd("status"))["campaigns"]["one"]["done"], 1)
 
+    def test_local_batch_and_recover(self):
+        scratch = self.pool / "scratch"
+        scratch.mkdir()
+        self.cmd(
+            "worker",
+            "--cpu-slots",
+            "1",
+            "--poll",
+            "0.01",
+            "--label",
+            "test",
+            "--local-batch",
+            "4",
+            "--scratch-dir",
+            str(scratch),
+        )
+        self.assertEqual(
+            json.loads(self.cmd("recover")), {"interrupted": [], "busy": 0}
+        )
+        self.assertEqual(json.loads(self.cmd("status"))["campaigns"]["one"]["done"], 1)
+        self.assertEqual(list(scratch.iterdir()), [])
+        self.cmd("worker", "--cpu-slots", "1", "--local-batch", "257", rc=2)
+
     def test_reject_no_gpu_or_zero_slots(self):
         self.cmd("worker", rc=2)
         self.cmd("worker", "--cpu-slots", "0", rc=2)

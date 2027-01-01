@@ -2,7 +2,7 @@
 
 `shardpool` schedules tasks across active Slurm allocations. Each visible GPU runs one task by default. [CPU slots, resource filters, resident batches and completion journals](docs/workers.md) are opt-in. Workers claim tasks from a shared filesystem as GPUs become available. The pool owner can add, withdraw, restore or reprioritize work without restarting workers.
 
-The package uses only the Python standard library. It requires Linux, Python 3.11+ and a shared filesystem with atomic directory rename. Each GPU worker uses the GPUs visible on its node through `CUDA_VISIBLE_DEVICES`. Remote recovery uses `sacct` when Slurm accounting is available.
+The package uses only the Python standard library. It requires Linux, Python 3.11+ and a shared filesystem with atomic directory rename. Each GPU worker uses the GPUs visible on its node through `CUDA_VISIBLE_DEVICES`. Remote recovery requires terminal evidence from Slurm. See [lease recovery](docs/workers.md#lease-recovery).
 
 ## Connect a project
 
@@ -81,14 +81,29 @@ running and eligible tasks alone. An exited worker cannot be revived.
 Drain requests, signals and the allocation deadline take precedence.
 
 Overrides are independent of the campaign catalog and survive a requeue of
-the same job ID. Clear them with `default` when done. In shared pools, give
-workers inherited read access to the owner-controlled `wait/` directory and
-its files. Older workers ignore overrides.
+the same job ID. Clear them with `default` when done. New pools initialize an
+owner-controlled `wait.json` table. Give workers inherited read access,
+including to future replacements. Keeping this path present avoids stale
+negative lookups on NFS. Existing pools using `wait/<job>.json` keep that
+layout and may see delays on the first change. Keep all workers and
+management commands on the same release.
 
 Use `drain --job 12345` to stop new claims for one allocation even when
-work is eligible. Existing claims finish. Use `undrain --job 12345` to
+work is eligible. Running processes finish. Locally queued groups are returned. Use `undrain --job 12345` to
 clear the restriction. Global drain takes precedence and leaves the
 per-job list intact. Check `draining_jobs` in `status`.
+
+### Run short tasks in local batches
+
+```bash
+python project_pool.py worker --local-batch 4 --scratch-dir /tmp
+```
+
+Each free slot leases up to four execution groups from the shared pool.
+The supervisor schedules them locally and commits the results together.
+Use idempotent tasks with durable shared output. Start with a small depth
+to limit replay after interruption. See [local batching](docs/workers.md#local-batching)
+for scratch storage, log archives and handover behavior.
 
 ## Modify a live queue
 

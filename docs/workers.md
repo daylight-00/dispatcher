@@ -2,8 +2,7 @@
 
 Use one pinned adapter and package version throughout a pool. Keep existing
 pools on their current release. Start a fresh directory when changing the
-runner, resource definitions or storage format. Old workers do not understand
-job drain. The default configuration keeps the original JSON snapshot format,
+runner, resource definitions or storage format. Workers older than 0.4 do not understand job drain. The default configuration keeps the original JSON snapshot format,
 one subprocess per GPU and manual recovery of failures.
 
 ## Select work by available resources
@@ -154,3 +153,62 @@ verifies the complete committed prefix. Never edit, rotate or truncate this
 file. Back up the entire pool at rest. The event log serves reporting only.
 
 For a reproducible comparison see [the queue benchmark](performance.md).
+
+
+## Local batching
+
+For many short, independent tasks, enable a bounded queue per supervisor.
+
+```bash
+python project_pool.py worker --local-batch 4 --scratch-dir /tmp
+python project_pool.py worker --cpu-slots 2 --local-batch 8
+```
+
+The default depth is zero and keeps direct dispatch. A positive depth
+(1 to 256) caps the number of execution groups per slot in one reservation.
+A resident runner may pack several tasks into one group. With two slots,
+depth four and a resident batch size of three, the upper bound is 24 claims.
+The shared pool still enforces global capacities, cache gates, eligibility,
+resource labels and parent completion. Held capacity includes queued groups.
+Large depths increase both the replay window and time to redistribute work.
+
+The supervisor keeps the local queue in memory. It creates private scratch
+under `--scratch-dir`, `SLURM_TMPDIR` or `/tmp`, in that order. Children
+receive the directory in `SHARDPOOL_SCRATCH`. Use it for disposable working
+data. The supervisor records the local manifest, collects attempt logs
+and publishes one ZIP under `runtime/logs` per completed reservation.
+Look up `log_archive` in completion events. Resident stderr stays in its
+shared startup log. Private scratch is removed on normal worker exit.
+Adapters must publish durable shared outputs before returning success.
+Only diagnostic logs are copied automatically.
+
+Local scheduling fills each slot from its own queue. Before advancing,
+the worker checks time remaining, stop signals, drain, pause and withdrawal.
+A changed priority takes effect at the next reservation. A failure stops
+new local launches in that reservation. Running groups finish and unstarted
+claims return to the shared pool without consuming a retry. The worker
+commits completed receipts and returns in a single state update. Other
+workers can claim returned tasks on their next poll. A return event closes
+the lease without charging execution time. Local execution seconds cover
+launch through detection of completion, divided equally within a resident
+batch. Accounting excludes local queue wait time.
+
+A hard kill can leave the full reservation outstanding, including tasks
+that already published output. Make commands idempotent and validate
+existing results on restart. Use direct dispatch for long tasks, highly
+variable durations or tight inter-task dependencies. Keep the authoritative
+pool and published outputs on shared storage.
+
+## Lease recovery
+
+A worker reconciles stale attempts during reservation. The owner can run
+`python project_pool.py recover` from a host with accounting access to
+reconcile without claiming any work. It reports interrupted keys and the
+remaining busy count. A local inherited lease continues to protect a live
+child. For a different node, the worker reads terminal states from
+`sacct`. When that command fails, a bounded `scontrol` query can confirm
+an exact, terminal job record. An empty accounting result, an ambiguous
+record, a missing job or a nonterminal state keeps the lease intact.
+A newer Slurm restart of the same job also fences the earlier run.
+The pool assumes one Slurm cluster and unique job IDs within its lifetime.
+Do not clear live leases manually.
