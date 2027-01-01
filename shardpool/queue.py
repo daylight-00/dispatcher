@@ -159,6 +159,8 @@ class Claim:
     cache_key: str = ""
     params: dict | None = field(default=None, repr=False, compare=False)
 
+    wave: int = 0
+
     @property
     def key(self):
         return self.runner + "/" + self.shard
@@ -213,6 +215,8 @@ class Queue:
             definitions[name] = (runner.gated, runner.resolve is not None, rows)
         self.version = digest([version, definitions])
         self.cached = None
+        self._validated = None
+        self._prefix = {}
 
     def init(self):
         self.root.mkdir(parents=True, exist_ok=False)
@@ -340,7 +344,7 @@ class Queue:
             return None  # Pre-0.5 pool with individual wait/<job>.json files.
         modes = json.loads(raw)
         if not isinstance(modes, dict):
-            raise ValueError("Invalid wait table")
+            raise TypeError("Invalid wait table")
         for key, value in modes.items():
             self._wait_path(key)
             if value not in ("on", "off"):
@@ -393,28 +397,49 @@ class Queue:
         catalog = self.catalog()
         keys = self.cached[2]
         data = json.loads(self.state.read_bytes())
+        # A cached prefix is valid only for the same checked catalog and
+        # committed journal. Recheck every active claim and every new receipt.
+        done = data["done"] if not self.journal else None
         if self.journal:
-            self.journal.load(data)
-        seen = set()
-        for category in ("busy", "done", "failed"):
-            for uid, actor in data[category].items():
+            previous = self._validated
+            self._validated = None
+            updates = self.journal.load(data)
+            if catalog is previous:
+                done = {uid: r for uid, r in updates.items() if r is not None}
+                if len(done) != len(updates):
+                    self._prefix.clear()
+            else:
+                self._prefix.clear()
+                done = data["done"]
+        for entries in (data["busy"], data["failed"], done):
+            for uid, actor in entries.items():
                 if (
-                    uid in seen
-                    or not isinstance(actor, dict)
-                    or keys.get(uid) != actor["campaign"]
+                    not isinstance(actor, dict)
+                    or uid not in keys
+                    or keys[uid] != actor["campaign"]
                     or actor["manifest"]
                     != catalog["campaigns"][actor["campaign"]]["sha256"]
+                    or (entries is not done and uid in data["done"])
+                    or (entries is data["busy"] and uid in data["failed"])
                 ):
                     raise ValueError("Unknown or duplicate state entry")
-                seen.add(uid)
+        if self.journal:
+            self._validated = catalog
         return catalog, data
 
+    def events(self, records):
+        """Append the entire transaction with one log open under the gate."""
+        rows = [
+            json.dumps({"time": time.time(), "action": kind, "key": key, **actor})
+            + "\n"
+            for kind, key, actor in records
+        ]
+        if rows:
+            with (self.runtime / "events.jsonl").open("a") as f:
+                f.writelines(rows)
+
     def event(self, kind, key, actor):
-        with (self.runtime / "events.jsonl").open("a") as f:
-            print(
-                json.dumps({"time": time.time(), "action": kind, "key": key, **actor}),
-                file=f,
-            )
+        self.events([(kind, key, actor)])
 
     def manage(
         self,
@@ -626,7 +651,10 @@ class Queue:
             return reg.command(claim.shard, copy.deepcopy(claim.params), claim.release)
         return reg.command(claim.shard, claim.release)
 
-    def reserve(self, devices, seconds, *, resources=DEFAULT_GPU, batch=False):
+    def reserve(self, devices, seconds, *, resources=DEFAULT_GPU, batch=False, depth=1):
+        if type(depth) is not int or not 1 <= depth <= 256:
+            raise ValueError("Expected local batch depth in 1..256")
+        group_limit = len(devices) * depth
         self.waiting_for_cache = False
         if not devices:
             return []
@@ -641,7 +669,7 @@ class Queue:
             for uid, actor in lost.items():
                 if actor.get("retries"):
                     state["failed"][uid] = dict(actor, retry=True)
-                self.event("interrupted", uid, actor)
+
             busy = state["busy"]
             capacities = catalog.get("capacities", {})
             occupied = Counter(v["exclusive"] for v in busy.values() if v["exclusive"])
@@ -673,7 +701,7 @@ class Queue:
                 key=lambda item: (item[1]["priority"], item[1]["order"]),
             )
             for name, c in order:
-                if self.drain_requested or len(groups) == len(devices):
+                if self.drain_requested or len(groups) == group_limit:
                     break
                 if name in blocked or self.blocked(c):
                     continue
@@ -682,8 +710,18 @@ class Queue:
                 records = c["spec"].get("records")
                 limit = reg.resident.batch_size if batch and reg.resident else 1
                 space = 0
-                for key in c["spec"]["keys"]:
-                    if len(groups) == len(devices) and not space:
+                keys = c["spec"]["keys"]
+                start = self._prefix.get(name, 0)
+                if self.journal:
+                    while (
+                        start < len(keys)
+                        and runner + "/" + keys[start] in state["done"]
+                    ):
+                        start += 1
+                    self._prefix[name] = start
+                for index in range(start, len(keys)):
+                    key = keys[index]
+                    if len(groups) == group_limit and not space:
                         break
                     uid = runner + "/" + key
                     if uid in state["done"] or key in excluded[name] or uid in busy:
@@ -706,21 +744,22 @@ class Queue:
                         )
                     ):
                         continue
-                    if len(groups) < len(devices):
-                        device = devices[len(groups)]
-                    else:
-                        device = next(
+                    slot = len(groups)
+                    if slot >= len(devices) and space:
+                        slot = next(
                             (
-                                d
-                                for d, g in groups.items()
+                                i
+                                for i, g in groups.items()
                                 if g[0].campaign == name
                                 and g[0].cache_key == task.cache_key
                                 and len(g) < limit
                             ),
-                            None,
+                            slot,
                         )
-                        if device is None:
-                            continue
+                    if slot == group_limit:
+                        continue
+                    wave, device_index = divmod(slot, len(devices))
+                    device = devices[device_index]
                     # Same prerequisite, one probe per runner and transaction.
                     group = (runner, task.ready_key or key, bool(task.ready_key))
                     if group not in readiness:
@@ -751,6 +790,7 @@ class Queue:
                         attempt,
                         task.cache_key,
                         copy.deepcopy(records[key]) if records is not None else None,
+                        wave=wave,
                     )
                     retry = state["failed"].pop(uid, {})
                     busy[uid] = {
@@ -767,18 +807,19 @@ class Queue:
                         "manifest": c["sha256"],
                     }
                     claims.append(claim)
-                    if device not in groups:
-                        groups[device] = []
+                    if slot not in groups:
+                        groups[slot] = []
                         space += limit
-                    groups[device].append(claim)
+                    groups[slot].append(claim)
                     space -= 1
             for group in groups.values():
                 for claim in group:
                     busy[claim.key]["batch_size"] = len(group)
             if claims or lost:
                 self._save(state)
-                for claim in claims:
-                    self.event("claim", claim.key, busy[claim.key])
+                events = [("interrupted", key, actor) for key, actor in lost.items()]
+                events.extend(("claim", c.key, busy[c.key]) for c in claims)
+                self.events(events)
             return claims
 
     def accounting(self, allocations=None):
@@ -845,8 +886,7 @@ class Queue:
                         )
                         moved.append(c.key)
                 self._save(state, moved)
-                for uid in moved:
-                    self.event("quarantine", uid, state["failed"][uid])
+                self.events(("quarantine", uid, state["failed"][uid]) for uid in moved)
         return {
             "checked": len(claims),
             "invalid": [c.key for c in invalid],
@@ -856,28 +896,33 @@ class Queue:
     def complete(self, claim, rc):
         return self.complete_many([(claim, rc)])[0]
 
-    def complete_many(self, results):
+    def complete_many(self, results, *, release=(), durations=None):
         """Commit a batch atomically. None marks a scheduled retry."""
         checked = []
         for claim, rc in results:
             if type(rc) is not int:
                 raise TypeError("Expected integer exit status")
             checked.append((claim, rc, rc != 0 or self._valid(claim)))
-        if not checked:
+        return self._settle(checked, release, durations)
+
+    def _settle(self, checked, release=(), durations=None, *, archive=None):
+        if not checked and not release:
             return []
         with self.session.mutex():
             state = self._snapshot()[1]
             events = []
             outcomes = []
+            for claim in release:
+                actor = self._take(state, claim)
+                if actor.get("retries"):
+                    state["failed"][claim.key] = dict(actor, retry=True)
+                events.append(("returned", claim.key, actor))
             for claim, rc, valid in checked:
-                actor = state["busy"].pop(claim.key, None)
-                if (
-                    not actor
-                    or actor["token"] != self.session.worker["token"]
-                    or actor["attempt"] != claim.attempt
-                    or actor.get("cache_key", "") != claim.cache_key
-                ):
-                    raise RuntimeError("Lost task ownership")
+                actor = self._take(state, claim)
+                if archive is not None:
+                    actor["log_archive"] = archive
+                if durations is not None:
+                    actor["execution_seconds"] = durations[claim.attempt]
                 runner = self.runners[claim.runner]
                 retries = actor.get("retries", 0)
                 retry = rc in runner.retry_codes and retries < runner.max_retries
@@ -898,6 +943,16 @@ class Queue:
                 )
                 outcomes.append(None if retry else rc)
             self._save(state, [key for kind, key, _ in events if kind == "done"])
-            for event in events:
-                self.event(*event)
+            self.events(events)
             return outcomes
+
+    def _take(self, state, claim):
+        actor = state["busy"].pop(claim.key, None)
+        if (
+            not actor
+            or actor["token"] != self.session.worker["token"]
+            or actor["attempt"] != claim.attempt
+            or actor.get("cache_key", "") != claim.cache_key
+        ):
+            raise RuntimeError("Lost task ownership")
+        return actor

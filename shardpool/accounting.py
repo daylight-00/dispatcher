@@ -31,6 +31,9 @@ def report(path, size, allocations):
                 if action == "claim":
                     pending.add(e["attempt"])
                     continue
+                if action == "returned":
+                    pending.discard(e["attempt"])
+                    continue
                 if action not in ("done", "failed", "retried", "interrupted"):
                     continue
                 attempt = e["attempt"]
@@ -44,9 +47,9 @@ def report(path, size, allocations):
                     # Detection time can be much later than actual interruption.
                     if action == "interrupted":
                         continue
-                    seconds = max(0.0, e["time"] - e["started"]) / e.get(
-                        "batch_size", 1
-                    )
+                    seconds = max(
+                        0.0, e.get("execution_seconds", e["time"] - e["started"])
+                    ) / e.get("batch_size", 1)
                     if e.get("kind", "gpu") == "gpu":
                         row["gpu_seconds"] += seconds
                     row["cpu_seconds"] += seconds * e.get("cpus", 0)

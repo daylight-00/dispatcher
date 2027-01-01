@@ -6,15 +6,17 @@ import os
 import select
 import signal
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
+from .local import run_window
 from .queue import Queue
 from .resident import Client
 from .resources import DEFAULT_GPU, Resources, bind, bindings
 
 
-def _launch(queue, group, resources, cpus, clients):
+def _launch(queue, group, resources, cpus, clients, *, scratch=None, logs=None):
     claim = group[0]
     device = claim.device
     config = queue.runners[claim.runner].resident
@@ -31,13 +33,16 @@ def _launch(queue, group, resources, cpus, clients):
     env = dict(
         os.environ, CUDA_VISIBLE_DEVICES=device if resources.kind == "gpu" else ""
     )
+    env.pop("SHARDPOOL_SCRATCH", None)
+    if scratch:
+        env["SHARDPOOL_SCRATCH"] = str(scratch)
     env.pop("SHARDPOOL_CACHE_DIR", None)
     if claim.cache_key:
         env["SHARDPOOL_CACHE_DIR"] = str(
             queue.runtime.absolute() / "cache" / claim.cache_key
         )
     lease = queue.session.session.fileno()
-    log = queue.runtime / "logs" / (claim.attempt + ".log")
+    log = (logs or queue.runtime / "logs") / (claim.attempt + ".log")
     if config is None:
         with log.open("xb") as stream:
             return subprocess.Popen(
@@ -50,13 +55,22 @@ def _launch(queue, group, resources, cpus, clients):
             )
     if client is None:
         client = clients[device] = Client(
-            config, scope, cpus, env, lease, log.with_suffix(".resident.log")
+            config,
+            scope,
+            cpus,
+            env,
+            lease,
+            queue.runtime / "logs" / log.with_suffix(".resident.log").name,
         )
     for c in group:
         (log.parent / (c.attempt + ".log")).write_text(
             "Resident stderr: " + client.log.name + "\n"
         )
-    client.submit(group, commands)
+    try:
+        client.submit(group, commands)
+    except (OSError, ValueError, TypeError, RuntimeError):
+        clients.pop(device).close()
+        raise
     return client
 
 
@@ -74,7 +88,39 @@ def _wait(live, poll):
     )
 
 
-def work(queue, devices, end, *, poll=1, wait_for_work=False, resources=DEFAULT_GPU):
+def work(
+    queue,
+    devices,
+    end,
+    *,
+    poll=1,
+    wait_for_work=False,
+    resources=DEFAULT_GPU,
+    local_batch=0,
+    scratch_dir=None,
+):
+    if type(local_batch) is not int or not 0 <= local_batch <= 256:
+        raise ValueError("Expected local batch depth in 0..256")
+    options = {"poll": poll, "wait_for_work": wait_for_work, "resources": resources}
+    if not local_batch:
+        if scratch_dir is not None:
+            raise ValueError("Scratch directory requires local batching")
+        return _work(queue, devices, end, **options)
+    base = scratch_dir or os.environ.get("SLURM_TMPDIR") or "/tmp"
+    with tempfile.TemporaryDirectory(prefix="shardpool-", dir=base) as scratch:
+        return _work(
+            queue,
+            devices,
+            end,
+            local_batch=local_batch,
+            scratch=Path(scratch).resolve(),
+            **options,
+        )
+
+
+def _work(
+    queue, devices, end, *, poll, wait_for_work, resources, local_batch=0, scratch=None
+):
     affinity = bindings(devices, resources)
     clients = {}
     live = {}
@@ -109,10 +155,35 @@ def work(queue, devices, end, *, poll=1, wait_for_work=False, resources=DEFAULT_
             launched_error = False
             free = [d for d in devices if d not in live]
             if free and not draining:
+                claims = queue.reserve(
+                    free,
+                    end - time.time(),
+                    resources=resources,
+                    batch=True,
+                    depth=local_batch or 1,
+                )
+                if local_batch and claims:
+                    failed |= run_window(
+                        queue,
+                        claims,
+                        scratch,
+                        lambda group, logs: _launch(
+                            queue,
+                            group,
+                            resources,
+                            affinity.get(group[0].device),
+                            clients,
+                            scratch=scratch,
+                            logs=logs,
+                        ),
+                        lambda active: _wait(active, poll),
+                        lambda: draining,
+                        end,
+                    )
+                    idle_polls = 1
+                    continue
                 groups = {}
-                for claim in queue.reserve(
-                    free, end - time.time(), resources=resources, batch=True
-                ):
+                for claim in claims:
                     groups.setdefault(claim.device, []).append(claim)
                 for device, group in groups.items():
                     try:
@@ -202,6 +273,13 @@ def cli(root, runners, version, *, journal=False):
     wait.add_argument("mode", nargs="?", choices=("on", "off", "default"))
     worker = cmd.add_parser("worker")
     worker.add_argument("--poll", type=float, default=1.0)
+    worker.add_argument(
+        "--local-batch",
+        type=int,
+        default=0,
+        help="Lease up to N groups per slot and settle them together",
+    )
+    worker.add_argument("--scratch-dir", type=Path)
     worker.add_argument("--cpu-slots", type=int)
     worker.add_argument("--cpus-per-slot", type=int)
     worker.add_argument("--memory-mb", type=int, default=0)
@@ -283,6 +361,10 @@ def cli(root, runners, version, *, journal=False):
                 bindings(devices, resources)
             except ValueError as error:
                 parser.error(str(error))
+            if not 0 <= args.local_batch <= 256 or (
+                args.scratch_dir and not args.local_batch
+            ):
+                parser.error("Expected --local-batch 1..256 when using scratch")
             if not 0 < args.poll <= 60:
                 parser.error("Expected poll interval in (0, 60]")
             if (
@@ -297,6 +379,8 @@ def cli(root, runners, version, *, journal=False):
                 devices,
                 int(os.environ["SLURM_JOB_END_TIME"]),
                 poll=args.poll,
+                local_batch=args.local_batch,
+                scratch_dir=args.scratch_dir,
                 wait_for_work=args.wait_for_work,
                 resources=resources,
             )

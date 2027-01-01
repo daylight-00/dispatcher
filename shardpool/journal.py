@@ -43,6 +43,7 @@ class Journal:
                 self.done[key] = receipt
         self.offset, self.sha = offset, digest
         state["done"] = self.done.copy()
+        return updates
 
     def commit(self, state, changed):
         digest = self.sha.copy()
