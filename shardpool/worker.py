@@ -9,9 +9,11 @@ import time
 from pathlib import Path
 
 from .queue import Queue
+from .resources import DEFAULT_GPU, Resources, bind, bindings
 
 
-def work(queue, devices, end, *, poll=1, wait_for_work=False):
+def work(queue, devices, end, *, poll=1, wait_for_work=False, resources=DEFAULT_GPU):
+    affinity = bindings(devices, resources)
     live = {}
     failed = False
     draining = False
@@ -41,11 +43,19 @@ def work(queue, devices, end, *, poll=1, wait_for_work=False):
             launched_error = False
             free = [d for d in devices if d not in live]
             if free and not draining:
-                for claim in queue.reserve(free, end - time.time()):
+                for claim in queue.reserve(
+                    free, end - time.time(), resources=resources
+                ):
                     log = queue.runtime / "logs" / (claim.attempt + ".log")
                     try:
                         command = list(queue.command(claim))
-                        env = dict(os.environ, CUDA_VISIBLE_DEVICES=claim.device)
+                        env = dict(
+                            os.environ,
+                            CUDA_VISIBLE_DEVICES=claim.device
+                            if resources.kind == "gpu"
+                            else "",
+                        )
+                        command = bind(command, affinity.get(claim.device), env)
                         env.pop("SHARDPOOL_CACHE_DIR", None)
                         if claim.cache_key:
                             env["SHARDPOOL_CACHE_DIR"] = str(
@@ -111,7 +121,7 @@ def _unique_object(items):
     return result
 
 
-def cli(root, runners, version):
+def cli(root, runners, version, *, journal=False):
     parser = argparse.ArgumentParser(description=__doc__)
     cmd = parser.add_subparsers(dest="action", required=True)
     for action in ("drain", "undrain"):
@@ -125,6 +135,11 @@ def cli(root, runners, version):
     wait.add_argument("job", help="Slurm job ID")
     wait.add_argument("mode", nargs="?", choices=("on", "off", "default"))
     worker = cmd.add_parser("worker")
+    worker.add_argument("--cpu-slots", type=int)
+    worker.add_argument("--cpus-per-slot", type=int)
+    worker.add_argument("--memory-mb", type=int, default=0)
+    worker.add_argument("--gpu-memory-mb", type=int, default=0)
+    worker.add_argument("--label", action="append", default=[])
     worker.add_argument(
         "--wait-for-work",
         action="store_true",
@@ -167,7 +182,7 @@ def cli(root, runners, version):
             source.add_argument("--keys", nargs="+")
     args = parser.parse_args()
     job = os.getenv("SLURM_JOB_ID", "")
-    queue = Queue(root, runners, version, job)
+    queue = Queue(root, runners, version, job, journal=journal)
     if args.action == "init":
         queue.init()
         return 0
@@ -182,18 +197,37 @@ def cli(root, runners, version):
             print(json.dumps({"job": args.job, "mode": mode}))
             return 0
         if args.action == "worker":
-            devices = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
+            kind = "gpu" if args.cpu_slots is None else "cpu"
+            if kind == "cpu":
+                if not 1 <= args.cpu_slots <= len(os.sched_getaffinity(0)):
+                    parser.error("Invalid CPU slot count")
+                devices = [f"cpu{i}" for i in range(args.cpu_slots)]
+            else:
+                devices = os.getenv("CUDA_VISIBLE_DEVICES", "").split(",")
+            cpus = (
+                args.cpus_per_slot
+                if args.cpus_per_slot is not None
+                else int(kind == "cpu")
+            )
+            try:
+                resources = Resources(
+                    kind, cpus, args.memory_mb, args.gpu_memory_mb, tuple(args.label)
+                )
+                bindings(devices, resources)
+            except ValueError as error:
+                parser.error(str(error))
             if (
                 not job.isdecimal()
                 or not all(devices)
                 or len(set(devices)) != len(devices)
             ):
-                parser.error("Expected Slurm GPU allocation")
+                parser.error("Expected Slurm allocation with valid slots")
             return work(
                 queue,
                 devices,
                 int(os.environ["SLURM_JOB_END_TIME"]),
                 wait_for_work=args.wait_for_work,
+                resources=resources,
             )
         if args.action == "accounting":
             print(json.dumps(queue.accounting(), indent=2))

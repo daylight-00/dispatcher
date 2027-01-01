@@ -13,6 +13,8 @@ from pathlib import Path
 
 from .accounting import report
 from .cache import cache_ready
+from .journal import Journal
+from .resources import DEFAULT_GPU, Resources
 from .storage import Session, publish
 
 
@@ -36,6 +38,14 @@ class Shard:
     exclusive: str = ""
     cache_key: str = ""
     ready_key: str = ""
+    resources: Resources = DEFAULT_GPU
+
+    @classmethod
+    def decode(cls, row):
+        if len(row) < 5:
+            return cls(*row)
+        kind, cpus, memory, gpu, labels = row[4]
+        return cls(*row[:4], Resources(kind, cpus, memory, gpu, tuple(labels)))
 
     def describe(self):
         if type(self.seconds) is not int or self.seconds <= 0:
@@ -50,6 +60,14 @@ class Shard:
             fields.append(identifier(self.cache_key) if self.cache_key else "")
         if self.ready_key:
             fields.append(identifier(self.ready_key))
+        if not isinstance(self.resources, Resources):
+            raise TypeError("Expected Resources")
+        if self.resources != DEFAULT_GPU:
+            r = self.resources
+            fields += [""] * (4 - len(fields))
+            fields.append(
+                [r.kind, r.cpus, r.memory_mb, r.gpu_memory_mb, list(r.labels)]
+            )
         return fields
 
 
@@ -127,7 +145,7 @@ class Claim:
 
 
 class Queue:
-    def __init__(self, root, runners, version, job=""):
+    def __init__(self, root, runners, version, job="", *, journal=False):
         self.root = Path(root)
         self.runtime = self.root / "runtime"
         self.control = self.root / "catalog.json"
@@ -137,7 +155,8 @@ class Queue:
         self.session = None
         self.waiting_for_cache = False
         self.drain_requested = False
-        definitions = {}
+        self.journal = Journal(self.state) if journal else None
+        definitions = {"storage/receipts": 1} if journal else {}
         for name, runner in runners.items():
             identifier(name)
             if (
@@ -170,7 +189,9 @@ class Queue:
         self.root.mkdir(parents=True, exist_ok=False)
         for name in ("leases", "logs"):
             (self.runtime / name).mkdir(parents=True)
-        publish(self.state, {"busy": {}, "done": {}, "failed": {}})
+        if self.journal:
+            self.journal.path.touch(exist_ok=False)
+        self._save({"busy": {}, "done": {}, "failed": {}})
         publish(
             self.control,
             {"version": self.version, "campaigns": {}, "history": [], "drain": False},
@@ -273,7 +294,8 @@ class Queue:
             publish(self.control, data)
 
     def read(self):
-        return self._snapshot()[1]
+        state = self._snapshot()[1]
+        return copy.deepcopy(state) if self.journal else state
 
     def _wait_path(self, job):
         if not isinstance(job, str) or not re.fullmatch(r"[1-9][0-9]*", job):
@@ -306,10 +328,18 @@ class Queue:
                 path.parent.mkdir(exist_ok=True)
                 publish(path, mode)
 
+    def _save(self, state, changed=()):
+        if self.journal:
+            self.journal.commit(state, changed)
+        else:
+            publish(self.state, state)
+
     def _snapshot(self):
         catalog = self.catalog()
         keys = self.cached[2]
         data = json.loads(self.state.read_bytes())
+        if self.journal:
+            self.journal.load(data)
         seen = set()
         for category in ("busy", "done", "failed"):
             for uid, actor in data[category].items():
@@ -458,11 +488,11 @@ class Queue:
                         )
                     c["release"] = release
                 elif action == "retry":
-                    state = self.read()
+                    state = self._snapshot()[1]
                     for uid, actor in list(state["failed"].items()):
                         if actor["campaign"] == name and not actor.get("retry"):
                             del state["failed"][uid]
-                    publish(self.state, state)
+                    self._save(state)
                 else:
                     raise ValueError("Invalid operation")
             data["history"].append(
@@ -540,7 +570,7 @@ class Queue:
             return reg.command(claim.shard, claim.params, claim.release)
         return reg.command(claim.shard, claim.release)
 
-    def reserve(self, devices, seconds):
+    def reserve(self, devices, seconds, *, resources=DEFAULT_GPU):
         self.waiting_for_cache = False
         if not devices:
             return []
@@ -562,7 +592,7 @@ class Queue:
             active_caches = set()
             for uid, actor in busy.items():
                 spec = catalog["campaigns"][actor["campaign"]]["spec"]
-                task = Shard(*spec["tasks"][uid.split("/", 1)[1]])
+                task = Shard.decode(spec["tasks"][uid.split("/", 1)[1]])
                 if task.cache_key:
                     active_caches.add(task.cache_key)
             # Only memoize for this transaction. A publisher can finish building
@@ -597,16 +627,16 @@ class Queue:
                     if len(claims) == len(devices):
                         break
                     uid = runner + "/" + key
-                    task = Shard(*c["spec"]["tasks"][key])
+                    if uid in state["done"] or key in excluded[name] or uid in busy:
+                        continue
+                    task = Shard.decode(c["spec"]["tasks"][key])
                     if (
-                        key in excluded[name]
-                        or uid in busy
-                        or uid in state["done"]
-                        or (
+                        (
                             uid in state["failed"]
                             and not state["failed"][uid].get("retry")
                         )
                         or task.seconds > seconds
+                        or not resources.accepts(task.resources)
                         or (
                             task.exclusive
                             and occupied[task.exclusive]
@@ -648,6 +678,8 @@ class Queue:
                     )
                     retry = state["failed"].pop(uid, {})
                     busy[uid] = {
+                        "kind": resources.kind,
+                        "cpus": resources.cpus,
                         "retries": retry.get("retries", 0),
                         **self.session.worker,
                         "campaign": name,
@@ -660,7 +692,7 @@ class Queue:
                     }
                     claims.append(claim)
             if claims or lost:
-                publish(self.state, state)
+                self._save(state)
                 for claim in claims:
                     self.event("claim", claim.key, busy[claim.key])
             return claims
@@ -710,7 +742,7 @@ class Queue:
                         record.get("device", ""),
                         campaign["release"],
                         record["attempt"],
-                        Shard(*spec["tasks"][key]).cache_key,
+                        Shard.decode(spec["tasks"][key]).cache_key,
                         copy.deepcopy(spec.get("records", {}).get(key)),
                     )
                 )
@@ -718,7 +750,7 @@ class Queue:
         moved = []
         if quarantine and invalid:
             with self.session.mutex():
-                state = self.read()
+                state = self._snapshot()[1]
                 for c in invalid:
                     old = state["done"].get(c.key)
                     if old and old["attempt"] == c.attempt:
@@ -726,7 +758,7 @@ class Queue:
                             state["done"].pop(c.key), rc=1, reason="audit"
                         )
                         moved.append(c.key)
-                publish(self.state, state)
+                self._save(state, moved)
                 for uid in moved:
                     self.event("quarantine", uid, state["failed"][uid])
         return {
@@ -744,7 +776,7 @@ class Queue:
         if not checked:
             return []
         with self.session.mutex():
-            state = self.read()
+            state = self._snapshot()[1]
             events = []
             outcomes = []
             for claim, rc, valid in checked:
@@ -775,7 +807,7 @@ class Queue:
                     ("retried" if retry else field, claim.key, dict(actor, rc=rc))
                 )
                 outcomes.append(None if retry else rc)
-            publish(self.state, state)
+            self._save(state, [key for kind, key, _ in events if kind == "done"])
             for event in events:
                 self.event(*event)
             return outcomes
