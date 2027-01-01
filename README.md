@@ -1,8 +1,8 @@
 # dispatcher
 
-`shardpool` schedules one task per GPU across active Slurm allocations. Workers claim tasks from a shared filesystem as GPUs become available. The pool owner can add, withdraw, restore or reprioritize work without restarting workers.
+`shardpool` schedules tasks across active Slurm allocations. Each visible GPU runs one task by default. [CPU slots, resource filters, resident batches and completion journals](docs/workers.md) are opt-in. Workers claim tasks from a shared filesystem as GPUs become available. The pool owner can add, withdraw, restore or reprioritize work without restarting workers.
 
-The package uses only the Python standard library. It requires Linux, Python 3.11+ and a shared filesystem with atomic directory rename. Each worker uses the GPUs visible on its node through `CUDA_VISIBLE_DEVICES`. Remote recovery uses `sacct` when Slurm accounting is available.
+The package uses only the Python standard library. It requires Linux, Python 3.11+ and a shared filesystem with atomic directory rename. Each GPU worker uses the GPUs visible on its node through `CUDA_VISIBLE_DEVICES`. Remote recovery uses `sacct` when Slurm accounting is available.
 
 ## Connect a project
 
@@ -55,9 +55,9 @@ after one second, then two, then every four seconds. Running tasks and cache
 waits keep the normal polling interval. Idle time counts against the allocation.
 
 If a task fails to launch or exits unsuccessfully, the worker records the
-failure and stays available for other campaigns. It never retries failed tasks
-automatically. The worker exits with status 1 if it observed any failure,
-even if a later retry succeeded.
+failure and stays available for other campaigns. Only explicitly listed exit codes can trigger a bounded automatic retry.
+The worker exits with status 1 if it observed any terminal failure, even
+if a later manual retry succeeded.
 
 The worker stops taking work on `drain`, SIGUSR1, SIGTERM or the Slurm deadline.
 Use `python project_pool.py drain` to finish active claims and release the
@@ -84,6 +84,11 @@ Overrides are independent of the campaign catalog and survive a requeue of
 the same job ID. Clear them with `default` when done. In shared pools, give
 workers inherited read access to the owner-controlled `wait/` directory and
 its files. Older workers ignore overrides.
+
+Use `drain --job 12345` to stop new claims for one allocation even when
+work is eligible. Existing claims finish. Use `undrain --job 12345` to
+clear the restriction. Global drain takes precedence and leaves the
+per-job list intact. Check `draining_jobs` in `status`.
 
 ## Modify a live queue
 
@@ -134,6 +139,7 @@ Install a `ParameterizedRunner` before starting the pool. It accepts new shard I
 ```python
 from shardpool import ParameterizedRunner
 
+
 def resolve(key, params):
     if set(params) != {"size"} or type(params["size"]) is not int:
         raise ValueError("Expected an integer size")
@@ -141,8 +147,16 @@ def resolve(key, params):
         raise ValueError("Size outside the supported range")
     return Shard(seconds=900)
 
+
 def process(key, params, release):
-    return [sys.executable, str(here / "process.py"), key, "--size", str(params["size"])]
+    return [
+        sys.executable,
+        str(here / "process.py"),
+        key,
+        "--size",
+        str(params["size"]),
+    ]
+
 
 # Include this entry in runners before calling cli on the controller and workers.
 runners["batch"] = ParameterizedRunner(resolve, process)
@@ -190,9 +204,11 @@ against the expected identity when opening it.
 ```python
 from shardpool import shared_cache
 
+
 def build(stage):
     write_index(stage / "index.bin")
     validate_index(stage / "index.bin")
+
 
 folder = shared_cache(build)
 validate_index(folder / "index.bin")
@@ -218,8 +234,8 @@ previously unkeyed shards. Existing catalog definitions retain their hashes.
 - Each campaign has an immutable task list and SHA-256 digest. Add another named campaign for more shards. Each runner/key pair is unique within the pool. A key file has one ID per line. The optional runner resolve callback can admit new IDs at runtime. Use content-addressed IDs and validate immutable inputs in the child. Never accept arbitrary commands from the catalog.
 - Workers read the catalog at each reservation under the same directory-rename mutex as the controller. Lower priority numbers run first. Ties use insertion order. In-flight claims finish before their GPU takes another task. The optional ready callback must be cheap, deterministic and free of side effects. Shared nonempty exclusive keys serialize work across campaigns by default.
 - Gated runners stay held until the owner calls `authorize NAME SHA256`. Pause is independent. The adapter must verify that release digest against its own evidence before any protected data access. The token is a public record of authorization.
-- Failure blocks subsequent claims for that campaign. Other campaigns continue. Use `retry NAME` after reviewing logs. It clears failed entries only. Interrupted claims are retried after local process leases close or remote Slurm accounting confirms termination. Missing accounting leaves ownership intact. Terminal state survives the last worker exiting. Check events.jsonl and attempt logs in runtime. Side effects must be safe to repeat if a node dies after output publication and before completion.
-- `drain` stops new claims globally and `undrain` reopens the pool. Send SIGUSR1 to the batch supervisor to drain one worker. Use exec in the batch script. Tasks must fit the remaining time indicated by SLURM_JOB_END_TIME. Set conservative per-shard minimums including a signal margin. The worker honours CUDA_VISIBLE_DEVICES. By default it exits when no running or eligible work remains. Adding a campaign does not submit a job or wake an exited allocation.
+- Terminal failure blocks subsequent claims for that campaign. Other campaigns continue. Use `retry NAME` after reviewing logs. It clears failed entries only. Interrupted claims are retried after local process leases close or remote Slurm accounting confirms termination. Missing accounting leaves ownership intact. Terminal state survives the last worker exiting. Check events.jsonl and attempt logs in runtime. Side effects must be safe to repeat if a node dies after output publication and before completion.
+- `drain` stops new claims globally and `undrain` reopens the pool. Send SIGUSR1 to the batch supervisor to drain one worker. Use exec in the batch script. Tasks must fit the remaining time indicated by SLURM_JOB_END_TIME. Set conservative per-shard minimums including a signal margin. GPU workers honour CUDA_VISIBLE_DEVICES. By default it exits when no running or eligible work remains. Adding a campaign does not submit a job or wake an exited allocation.
 - Requires coherent reads, atomic same-filesystem directory rename, local flock inheritance and a common writable runtime directory. Retain lease files for recovery. If an owner process dies during a cross-node control transaction outside Slurm, inspect the gate owner and confirm termination before manual recovery. Never remove a live gate. Use this queue only among trusted participants.
 
 ## Shared storage
