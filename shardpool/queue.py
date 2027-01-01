@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .accounting import report
 from .cache import cache_ready
 from .storage import Session, publish
 
@@ -60,6 +61,10 @@ class Runner:
     ready: Callable[[str], bool] = lambda key: True
     resolve: Callable[[str], Shard] | None = None
 
+    validate: Callable[["Claim"], bool] | None = None
+    retry_codes: tuple[int, ...] = ()
+    max_retries: int = 0
+
     def describe(self, key):
         identifier(key)
         task = self.shards.get(key)
@@ -80,6 +85,10 @@ class ParameterizedRunner:
     command: Callable[[str, dict, str], Sequence[str]]
     gated: bool = False
     ready: Callable[[str, dict], bool] = lambda key, params: True
+
+    validate: Callable[["Claim"], bool] | None = None
+    retry_codes: tuple[int, ...] = ()
+    max_retries: int = 0
 
     def describe(self, key, params):
         identifier(key)
@@ -131,6 +140,22 @@ class Queue:
         definitions = {}
         for name, runner in runners.items():
             identifier(name)
+            if (
+                type(runner.max_retries) is not int
+                or runner.max_retries < 0
+                or not isinstance(runner.retry_codes, tuple)
+                or any(type(code) is not int or not code for code in runner.retry_codes)
+                or bool(runner.max_retries) != bool(runner.retry_codes)
+            ):
+                raise ValueError(
+                    "Specify failure codes and a positive retry limit together"
+                )
+            if runner.validate is not None or runner.retry_codes:
+                definitions["policy/" + name] = (
+                    runner.validate is not None,
+                    runner.retry_codes,
+                    runner.max_retries,
+                )
             if isinstance(runner, ParameterizedRunner):
                 definitions[name] = ("parameters-v1", runner.gated)
                 continue
@@ -316,6 +341,7 @@ class Queue:
         hold=False,
         release="",
         records=None,
+        job=None,
     ):
         if os.geteuid() != self.root.stat().st_uid:
             raise PermissionError("Only the owner may manage campaigns")
@@ -323,6 +349,10 @@ class Queue:
             raise ValueError("Expected a non-negative priority")
         if records is not None and action != "add":
             raise ValueError("Records can only be supplied to add")
+        if job is not None:
+            if action not in ("drain", "undrain"):
+                raise ValueError("Only drain and undrain take a job")
+            self._wait_path(job)
         with self.session.mutex():
             # Edit a private copy so a rejected change cannot affect the live view.
             self.catalog()
@@ -371,7 +401,16 @@ class Queue:
                     "release": "",
                 }
             elif action in ("drain", "undrain"):
-                data["drain"] = action == "drain"
+                if job is None:
+                    data["drain"] = action == "drain"
+                else:
+                    draining = set(data.get("draining_jobs", []))
+                    if action == "drain":
+                        draining.add(job)
+                    else:
+                        draining.discard(job)
+                    data["draining_jobs"] = sorted(draining)
+                    changes["job"] = job
             else:
                 if name not in campaigns:
                     raise ValueError(f"Unknown campaign {name}")
@@ -421,7 +460,7 @@ class Queue:
                 elif action == "retry":
                     state = self.read()
                     for uid, actor in list(state["failed"].items()):
-                        if actor["campaign"] == name:
+                        if actor["campaign"] == name and not actor.get("retry"):
                             del state["failed"][uid]
                     publish(self.state, state)
                 else:
@@ -464,7 +503,13 @@ class Queue:
                     )
                     for k in removed
                 )
+                retries = sum(
+                    v["campaign"] == name and v.get("retry", False)
+                    for v in state["failed"].values()
+                )
+                nums["failed"] -= retries
                 result[name] = {
+                    "retrying": retries,
                     "runner": c["spec"]["runner"],
                     "priority": c["priority"],
                     "held": self.blocked(c),
@@ -476,6 +521,7 @@ class Queue:
                 }
             return {
                 "drain": catalog["drain"],
+                "draining_jobs": catalog.get("draining_jobs", []),
                 **(
                     {"capacities": dict(catalog["capacities"])}
                     if catalog.get("capacities")
@@ -502,9 +548,13 @@ class Queue:
             raise ValueError("Invalid GPU mask")
         with self.session.mutex():
             catalog, state = self._snapshot()
-            self.drain_requested = catalog["drain"]
+            self.drain_requested = catalog["drain"] or self.job in catalog.get(
+                "draining_jobs", ()
+            )
             lost = self.session.reconcile(state)
             for uid, actor in lost.items():
+                if actor.get("retries"):
+                    state["failed"][uid] = dict(actor, retry=True)
                 self.event("interrupted", uid, actor)
             busy = state["busy"]
             capacities = catalog.get("capacities", {})
@@ -526,9 +576,10 @@ class Queue:
             blocked = {
                 v["campaign"]
                 for uid, v in state["failed"].items()
-                if uid.split("/", 1)[1] not in excluded[v["campaign"]]
+                if not v.get("retry")
+                and uid.split("/", 1)[1] not in excluded[v["campaign"]]
             }
-            used = set(busy) | set(state["done"]) | set(state["failed"])
+
             claims = []
             order = sorted(
                 catalog["campaigns"].items(),
@@ -549,7 +600,12 @@ class Queue:
                     task = Shard(*c["spec"]["tasks"][key])
                     if (
                         key in excluded[name]
-                        or uid in used
+                        or uid in busy
+                        or uid in state["done"]
+                        or (
+                            uid in state["failed"]
+                            and not state["failed"][uid].get("retry")
+                        )
                         or task.seconds > seconds
                         or (
                             task.exclusive
@@ -590,7 +646,9 @@ class Queue:
                         task.cache_key,
                         copy.deepcopy(records[key]) if records is not None else None,
                     )
+                    retry = state["failed"].pop(uid, {})
                     busy[uid] = {
+                        "retries": retry.get("retries", 0),
                         **self.session.worker,
                         "campaign": name,
                         "device": device,
@@ -607,31 +665,117 @@ class Queue:
                     self.event("claim", claim.key, busy[claim.key])
             return claims
 
+    def accounting(self):
+        with self.session.mutex():
+            self.catalog()
+            return report(self.runtime)
+
+    def _valid(self, claim):
+        if claim.cache_key and not cache_ready(
+            self.runtime / "cache" / claim.cache_key
+        ):
+            return False
+        validate = self.runners[claim.runner].validate
+        if validate is None:
+            return True
+        try:
+            return validate(claim) is True
+        except Exception as exc:  # noqa: BLE001 - validator plugins fail closed
+            print("validation failed", claim.key, repr(exc), flush=True)
+            return False
+
+    def audit(self, name, *, quarantine=False):
+        """Revalidate committed receipts outside the gate. Never launch a retry."""
+        if quarantine and os.geteuid() != self.root.stat().st_uid:
+            raise PermissionError("Only the owner may quarantine outputs")
+        with self.session.mutex():
+            catalog, state = self._snapshot()
+            if name not in catalog["campaigns"]:
+                raise ValueError("Unknown campaign")
+            campaign = catalog["campaigns"][name]
+            spec = campaign["spec"]
+            runner = spec["runner"]
+            if self.runners[runner].validate is None:
+                raise ValueError("Audit requires an output validator")
+            claims = []
+            for uid, record in state["done"].items():
+                if record["campaign"] != name:
+                    continue
+                key = uid.split("/", 1)[1]
+                claims.append(
+                    Claim(
+                        name,
+                        runner,
+                        key,
+                        record.get("device", ""),
+                        campaign["release"],
+                        record["attempt"],
+                        Shard(*spec["tasks"][key]).cache_key,
+                        copy.deepcopy(spec.get("records", {}).get(key)),
+                    )
+                )
+        invalid = [c for c in claims if not self._valid(c)]
+        moved = []
+        if quarantine and invalid:
+            with self.session.mutex():
+                state = self.read()
+                for c in invalid:
+                    old = state["done"].get(c.key)
+                    if old and old["attempt"] == c.attempt:
+                        state["failed"][c.key] = dict(
+                            state["done"].pop(c.key), rc=1, reason="audit"
+                        )
+                        moved.append(c.key)
+                publish(self.state, state)
+                for uid in moved:
+                    self.event("quarantine", uid, state["failed"][uid])
+        return {
+            "checked": len(claims),
+            "invalid": [c.key for c in invalid],
+            "quarantined": moved,
+        }
+
     def complete(self, claim, rc):
+        return self.complete_many([(claim, rc)])[0]
+
+    def complete_many(self, results):
+        """Commit a batch atomically. None marks a scheduled retry."""
+        checked = [(claim, rc, rc != 0 or self._valid(claim)) for claim, rc in results]
+        if not checked:
+            return []
         with self.session.mutex():
             state = self.read()
-            actor = state["busy"].pop(claim.key, None)
-            if (
-                not actor
-                or actor["token"] != self.session.worker["token"]
-                or actor["attempt"] != claim.attempt
-                or actor.get("cache_key", "") != claim.cache_key
-            ):
-                raise RuntimeError("Lost task ownership")
-            if (
-                rc == 0
-                and claim.cache_key
-                and not cache_ready(self.runtime / "cache" / claim.cache_key)
-            ):
-                print("missing cache publication", claim.key, flush=True)
-                rc = 1
-            field = "failed" if rc else "done"
-            state[field][claim.key] = {
-                "campaign": actor["campaign"],
-                "manifest": actor["manifest"],
-                "attempt": actor["attempt"],
-                "rc": rc,
-            }
+            events = []
+            outcomes = []
+            for claim, rc, valid in checked:
+                actor = state["busy"].pop(claim.key, None)
+                if (
+                    not actor
+                    or actor["token"] != self.session.worker["token"]
+                    or actor["attempt"] != claim.attempt
+                    or actor.get("cache_key", "") != claim.cache_key
+                ):
+                    raise RuntimeError("Lost task ownership")
+                runner = self.runners[claim.runner]
+                retries = actor.get("retries", 0)
+                retry = rc in runner.retry_codes and retries < runner.max_retries
+                if not valid:
+                    rc = 1
+                field = "failed" if rc else "done"
+                receipt = {
+                    k: actor[k] for k in ("campaign", "manifest", "attempt", "device")
+                }
+                receipt["rc"] = rc
+                if not valid:
+                    receipt["reason"] = "validation"
+                if retry:
+                    receipt.update(retry=True, retries=retries + 1)
+                state[field][claim.key] = receipt
+                events.append(
+                    ("retried" if retry else field, claim.key, dict(actor, rc=rc))
+                )
+                outcomes.append(None if retry else rc)
             publish(self.state, state)
-            self.event(field, claim.key, dict(actor, rc=rc))
-            return rc
+            for event in events:
+                self.event(*event)
+            return outcomes

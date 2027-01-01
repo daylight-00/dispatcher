@@ -24,14 +24,18 @@ def work(queue, devices, end, *, poll=1, wait_for_work=False):
     previous = {s: signal.signal(s, stop) for s in (signal.SIGUSR1, signal.SIGTERM)}
     try:
         while True:
+            finished = []
             for gpu, (claim, proc) in list(live.items()):
                 rc = proc.poll()
                 if rc is None:
                     continue
-                rc = queue.complete(claim, rc)
+                finished.append((claim, rc))
+                del live[gpu]
+            for (claim, _), rc in zip(
+                finished, queue.complete_many(finished), strict=True
+            ):
                 print("finish", claim.key, rc, flush=True)
                 failed |= bool(rc)
-                del live[gpu]
             if not live and (draining or time.time() >= end):
                 return int(failed)
             launched_error = False
@@ -64,9 +68,8 @@ def work(queue, devices, end, *, poll=1, wait_for_work=False):
                         RuntimeError,
                     ) as exc:
                         print("launch failed", claim.key, repr(exc), flush=True)
-                        queue.complete(claim, 127)
+                        failed |= bool(queue.complete(claim, 127))
                         launched_error = True
-                        failed = True
                         continue
                     live[claim.device] = (claim, proc)
                     print("start", claim.key, claim.device, log, flush=True)
@@ -111,7 +114,12 @@ def _unique_object(items):
 def cli(root, runners, version):
     parser = argparse.ArgumentParser(description=__doc__)
     cmd = parser.add_subparsers(dest="action", required=True)
-    for action in ("init", "status", "drain", "undrain", "history"):
+    for action in ("drain", "undrain"):
+        cmd.add_parser(action).add_argument("--job")
+    audit = cmd.add_parser("audit")
+    audit.add_argument("name")
+    audit.add_argument("--quarantine", action="store_true")
+    for action in ("init", "status", "accounting", "history"):
         cmd.add_parser(action)
     wait = cmd.add_parser("wait", help="Show or change idle waiting for one allocation")
     wait.add_argument("job", help="Slurm job ID")
@@ -187,6 +195,16 @@ def cli(root, runners, version):
                 int(os.environ["SLURM_JOB_END_TIME"]),
                 wait_for_work=args.wait_for_work,
             )
+        if args.action == "accounting":
+            print(json.dumps(queue.accounting(), indent=2))
+            return 0
+        if args.action == "audit":
+            try:
+                result = queue.audit(args.name, quarantine=args.quarantine)
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
+            print(json.dumps(result, indent=2))
+            return int(bool(result["invalid"]))
         if args.action == "history":
             print(json.dumps(queue.catalog()["history"], indent=2))
             return 0
