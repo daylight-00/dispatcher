@@ -1,4 +1,4 @@
-"""Run a finite allocation. No submission, idle daemon or shell command input."""
+"""Dispatch registered tasks within a finite Slurm allocation."""
 
 import argparse
 import json
@@ -11,10 +11,11 @@ from pathlib import Path
 from .queue import Queue
 
 
-def work(queue, devices, end, *, poll=1):
+def work(queue, devices, end, *, poll=1, wait_for_work=False):
     live = {}
     failed = False
     draining = False
+    idle_polls = 1
 
     def stop(*args):
         nonlocal draining
@@ -31,6 +32,8 @@ def work(queue, devices, end, *, poll=1):
                 print("finish", claim.key, rc, flush=True)
                 failed |= bool(rc)
                 del live[gpu]
+            if not live and (draining or time.time() >= end):
+                return int(failed)
             launched_error = False
             free = [d for d in devices if d not in live]
             if free and not draining:
@@ -67,14 +70,23 @@ def work(queue, devices, end, *, poll=1):
                         continue
                     live[claim.device] = (claim, proc)
                     print("start", claim.key, claim.device, log, flush=True)
-            if not live:
-                if launched_error:
-                    # A launch error may leave other campaigns ready. Retry
-                    # scheduling once after failed starts, never wait for new work.
-                    continue
-                if draining or not queue.waiting_for_cache:
+            if launched_error and not live:
+                # Check other campaigns now. Failed claims require explicit retry.
+                idle_polls = 1
+                continue
+            if live or queue.waiting_for_cache:
+                idle_polls = 1
+                time.sleep(poll)
+                continue
+            if not wait_for_work or queue.drain_requested:
+                return int(failed)
+            # Back off shared filesystem access, but check signals every poll.
+            for _ in range(idle_polls):
+                remaining = end - time.time()
+                if draining or remaining <= 0:
                     return int(failed)
-            time.sleep(poll)
+                time.sleep(min(poll, remaining))
+            idle_polls = min(2 * idle_polls, 4)
     finally:
         for _, proc in live.values():
             if proc.poll() is None:
@@ -96,8 +108,14 @@ def _unique_object(items):
 def cli(root, runners, version):
     parser = argparse.ArgumentParser(description=__doc__)
     cmd = parser.add_subparsers(dest="action", required=True)
-    for action in ("init", "status", "drain", "undrain", "worker", "history"):
+    for action in ("init", "status", "drain", "undrain", "history"):
         cmd.add_parser(action)
+    worker = cmd.add_parser("worker")
+    worker.add_argument(
+        "--wait-for-work",
+        action="store_true",
+        help="Keep polling an empty pool until drain or the Slurm allocation ends.",
+    )
     for action in (
         "pause",
         "resume",
@@ -145,7 +163,12 @@ def cli(root, runners, version):
                 or len(set(devices)) != len(devices)
             ):
                 parser.error("Expected Slurm GPU allocation")
-            return work(queue, devices, int(os.environ["SLURM_JOB_END_TIME"]))
+            return work(
+                queue,
+                devices,
+                int(os.environ["SLURM_JOB_END_TIME"]),
+                wait_for_work=args.wait_for_work,
+            )
         if args.action == "history":
             print(json.dumps(queue.catalog()["history"], indent=2))
             return 0

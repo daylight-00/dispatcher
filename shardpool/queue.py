@@ -127,6 +127,7 @@ class Queue:
         self.job = job
         self.session = None
         self.waiting_for_cache = False
+        self.drain_requested = False
         definitions = {}
         for name, runner in runners.items():
             identifier(name)
@@ -197,20 +198,24 @@ class Queue:
         return data
 
     def read(self):
-        self.catalog()
+        return self._snapshot()[1]
+
+    def _snapshot(self):
+        catalog = self.catalog()
+        keys = self.cached[2]
         data = json.loads(self.state.read_bytes())
         seen = set()
         for category in ("busy", "done", "failed"):
             for uid, actor in data[category].items():
                 if (
                     uid in seen
-                    or self.cached[2].get(uid) != actor["campaign"]
+                    or keys.get(uid) != actor["campaign"]
                     or actor["manifest"]
-                    != self.cached[1]["campaigns"][actor["campaign"]]["sha256"]
+                    != catalog["campaigns"][actor["campaign"]]["sha256"]
                 ):
                     raise ValueError("Unknown or duplicate state entry")
                 seen.add(uid)
-        return data
+        return catalog, data
 
     def event(self, kind, key, actor):
         with (self.runtime / "events.jsonl").open("a") as f:
@@ -361,8 +366,7 @@ class Queue:
 
     def status(self):
         with self.session.mutex():
-            catalog = self.catalog()
-            state = self.read()
+            catalog, state = self._snapshot()
             counts = {
                 k: Counter(v["campaign"] for v in entries.values())
                 for k, entries in state.items()
@@ -411,8 +415,8 @@ class Queue:
         if len(set(devices)) != len(devices) or not all(devices):
             raise ValueError("Invalid GPU mask")
         with self.session.mutex():
-            catalog = self.catalog()
-            state = self.read()
+            catalog, state = self._snapshot()
+            self.drain_requested = catalog["drain"]
             lost = self.session.reconcile(state)
             for uid, actor in lost.items():
                 self.event("interrupted", uid, actor)
@@ -444,7 +448,7 @@ class Queue:
                 key=lambda item: (item[1]["priority"], item[1]["order"]),
             )
             for name, c in order:
-                if catalog["drain"] or len(claims) == len(devices):
+                if self.drain_requested or len(claims) == len(devices):
                     break
                 if name in blocked or self.blocked(c):
                     continue

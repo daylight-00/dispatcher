@@ -46,6 +46,23 @@ python project_pool.py status
 python project_pool.py history
 ```
 
+### Keep an allocation open between campaigns
+
+To start with an empty pool or leave gaps between campaigns, run
+`python project_pool.py worker --wait-for-work` inside the allocated job.
+Add campaigns from another terminal as usual. An idle worker checks the pool
+after one second, then two, then every four seconds. Running tasks and cache
+waits keep the normal polling interval. Idle time counts against the allocation.
+
+If a task fails to launch or exits unsuccessfully, the worker records the
+failure and stays available for other campaigns. It never retries failed tasks
+automatically. The worker exits with status 1 if it observed any failure,
+even if a later retry succeeded.
+
+The worker stops taking work on `drain`, SIGUSR1, SIGTERM or the Slurm deadline.
+Use `python project_pool.py drain` to finish active claims and release the
+allocation early when the worker is the last step of the batch script.
+
 ## Modify a live queue
 
 The owner can withdraw selected IDs or an entire campaign. These commands take effect at the next reservation. A claim already reserved on a GPU finishes normally. Workers leave completed outputs, cache files, logs and failure records in place.
@@ -157,7 +174,7 @@ previously unkeyed shards. Existing catalog definitions retain their hashes.
 - Workers read the catalog at each reservation under the same directory-rename mutex as the controller. Lower priority numbers run first. Ties use insertion order. In-flight claims finish before their GPU takes another task. The optional ready callback must be cheap, deterministic and free of side effects. Shared nonempty exclusive keys serialize work even across campaigns.
 - Gated runners stay held until the owner calls `authorize NAME SHA256`. Pause is independent. The adapter must verify that release digest against its own evidence before any protected data access. The token is a public record of authorization.
 - Failure blocks subsequent claims for that campaign. Other campaigns continue. Use `retry NAME` after reviewing logs. It clears failed entries only. Interrupted claims are retried after local process leases close or remote Slurm accounting confirms termination. Missing accounting leaves ownership intact. Terminal state survives the last worker exiting. Check events.jsonl and attempt logs in runtime. Side effects must be safe to repeat if a node dies after output publication and before completion.
-- `drain` stops new claims globally and `undrain` reopens the pool. Send SIGUSR1 to the batch supervisor to drain one worker. Use exec in the batch script. Tasks must fit the remaining time indicated by SLURM_JOB_END_TIME. Set conservative per-shard minimums including a signal margin. The worker honours CUDA_VISIBLE_DEVICES. It exits when no running or eligible work remains. Adding a campaign does not submit a job or wake an exited allocation.
+- `drain` stops new claims globally and `undrain` reopens the pool. Send SIGUSR1 to the batch supervisor to drain one worker. Use exec in the batch script. Tasks must fit the remaining time indicated by SLURM_JOB_END_TIME. Set conservative per-shard minimums including a signal margin. The worker honours CUDA_VISIBLE_DEVICES. By default it exits when no running or eligible work remains. Adding a campaign does not submit a job or wake an exited allocation.
 - Requires coherent reads, atomic same-filesystem directory rename, local flock inheritance and a common writable runtime directory. Retain lease files for recovery. If an owner process dies during a cross-node control transaction outside Slurm, inspect the gate owner and confirm termination before manual recovery. Never remove a live gate. Use this queue only among trusted participants.
 
 ## Shared storage

@@ -38,6 +38,11 @@ def runners(base):
     def command(key, params, release):
         return [sys.executable, "-c", PROGRAM, str(base), key, str(params["size"])]
 
+    def broken(key, release):
+        if key == "missing":
+            return [str(base / "missing")]
+        return [sys.executable, "-c", "raise SystemExit(5)"]
+
     return {
         "new": ParameterizedRunner(
             resolve, command, ready=lambda k, p: (base / "ready").exists()
@@ -46,13 +51,16 @@ def runners(base):
             {k: Shard(1) for k in ("first", "extra", "keep", "end")},
             lambda k, r: command(k, {"size": 1}, r),
         ),
+        "broken": Runner({"missing": Shard(1), "error": Shard(1)}, broken),
         "gated": ParameterizedRunner(resolve, command, gated=True),
     }
 
 
-def live_worker(root):
+def live_worker(root, wait_for_work=False):
     with Queue(root, runners(root), "v1", "777") as q:
-        raise SystemExit(work(q, ["0"], time.time() + 30, poll=0.01))
+        raise SystemExit(
+            work(q, ["0"], time.time() + 30, poll=0.01, wait_for_work=wait_for_work)
+        )
 
 
 class LiveTests(unittest.TestCase):
@@ -73,6 +81,84 @@ class LiveTests(unittest.TestCase):
         ):
             self.assertEqual(cli(self.root, self.runners, "v1"), 0)
         return json.loads(stream.getvalue())
+
+    def start_waiting_worker(self):
+        worker = multiprocessing.get_context("spawn").Process(
+            target=live_worker, args=(self.root, True)
+        )
+        worker.start()
+
+        def cleanup():
+            if worker.is_alive():
+                worker.kill()
+            worker.join()
+
+        self.addCleanup(cleanup)
+        return worker
+
+    def wait_for_campaign(self, name, state):
+        for _ in range(500):
+            if self.q.status()["campaigns"][name][state]:
+                return
+            time.sleep(0.01)
+        self.fail(f"Campaign {name} did not reach {state}")
+
+    def test_wait_for_work_across_idle_gaps_and_drain(self):
+        worker = self.start_waiting_worker()
+        for name in ("extra", "end"):
+            self.call("add", name, "fixed", "--keys", name, "--hold")
+            time.sleep(0.1)
+            self.assertTrue(worker.is_alive())
+            self.call("resume", name)
+            self.wait_for_campaign(name, "done")
+        self.call("drain")
+        worker.join(5)
+        self.assertEqual(worker.exitcode, 0)
+
+    def test_wait_after_failure_preserves_status_and_accepts_other_work(self):
+        worker = self.start_waiting_worker()
+        for key in ("missing", "error"):
+            self.call("add", key, "broken", "--keys", key)
+            self.wait_for_campaign(key, "failed")
+        self.call("add", "later", "fixed", "--keys", "extra")
+        self.wait_for_campaign("later", "done")
+        self.call("drain")
+        worker.join(5)
+        self.assertEqual(worker.exitcode, 1)
+        failed = self.q.read()["failed"]
+        self.assertEqual(failed["broken/missing"]["rc"], 127)
+        self.assertEqual(failed["broken/error"]["rc"], 5)
+        self.assertEqual(len(list((self.q.runtime / "logs").iterdir())), 3)
+
+    def test_idle_backoff_reads_catalog_once_per_reservation(self):
+        now = 0
+        reads = []
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def catalog():
+            reads.append(now)
+            return Queue.catalog(self.q)
+
+        with (
+            patch("shardpool.worker.time") as clock,
+            patch.object(self.q, "catalog", catalog),
+        ):
+            clock.time.side_effect = lambda: now
+            clock.sleep.side_effect = sleep
+            self.assertEqual(work(self.q, ["0"], 12.5, wait_for_work=True), 0)
+        self.assertEqual(reads, [0, 1, 3, 7, 11])
+        self.assertEqual(now, 12.5)
+
+    def test_wait_for_work_respects_deadline_and_is_opt_in(self):
+        with patch("shardpool.worker.time.sleep") as sleep:
+            self.assertEqual(work(self.q, ["0"], time.time() + 30), 0)
+            self.assertEqual(
+                work(self.q, ["0"], time.time() - 1, wait_for_work=True), 0
+            )
+            sleep.assert_not_called()
 
     def test_live_manifest_and_removal(self):
         q = self.q
